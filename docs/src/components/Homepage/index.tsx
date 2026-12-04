@@ -16,15 +16,16 @@ export default function Homepage() {
           <p className={styles.eyebrow}>Kubernetes → OIDC → Microsoft Entra ID</p>
           <h1>Identity without a client secret.</h1>
           <p className={styles.lede}>
-            Reconcile the issuer, managed identity, federated credential, and
-            ServiceAccount relationship as one inspectable control plane.
+            Give Pods on OpenShift and Kubernetes an Azure identity with no
+            secrets to rotate. Install once per cluster, then let application
+            teams create identities with one Kubernetes object.
           </p>
           <div className={styles.actions}>
-            <Link className={styles.primaryAction} to="/getting-started/installation">
-              Install the operator
+            <Link className={styles.primaryAction} to="/getting-started/overview">
+              Get started
             </Link>
-            <Link className={styles.secondaryAction} to="/architecture/overview">
-              Read the architecture
+            <Link className={styles.secondaryAction} to="/getting-started/how-it-works">
+              How it works
             </Link>
           </div>
         </div>
@@ -50,30 +51,30 @@ export default function Homepage() {
 
       <section className={styles.audiences} aria-labelledby="choose-path">
         <div className={styles.sectionLead}>
-          <p className={styles.eyebrow}>Two ways into the same system</p>
-          <h2 id="choose-path">Choose the depth you need.</h2>
+          <p className={styles.eyebrow}>Built for platform teams</p>
+          <h2 id="choose-path">Set it up once. Offer it as self-service.</h2>
         </div>
         <div className={styles.paths}>
           <article>
             <span className={styles.pathNumber}>01</span>
             <div>
-              <h3>Use an identity</h3>
+              <h3>Set up the cluster</h3>
               <p>
-                Create a WorkloadIdentity, use its ServiceAccount, and verify
-                Azure token exchange from a Pod.
+                Prepare Azure, install the chart, publish the cluster issuer,
+                and prove a Pod can get an Azure token.
               </p>
-              <Link to="/guides/workload-identity">Application developer guide →</Link>
+              <Link to="/getting-started/plan">Plan your installation →</Link>
             </div>
           </article>
           <article>
             <span className={styles.pathNumber}>02</span>
             <div>
-              <h3>Operate the control plane</h3>
+              <h3>Offer it to application teams</h3>
               <p>
-                Install the chart, publish the issuer, govern permissions, and
-                understand deletion and recovery boundaries.
+                Grant namespace RBAC, enforce naming, agree on role assignments,
+                and hand teams a template they can copy.
               </p>
-              <Link to="/getting-started/installation">Platform operator guide →</Link>
+              <Link to="/guides/onboard-teams">Onboard application teams →</Link>
             </div>
           </article>
         </div>
@@ -87,23 +88,23 @@ export default function Homepage() {
         <ul>
           <li>
             <strong>Retain by default</strong>
-            <span>Azure resources survive deletion unless cleanup is requested.</span>
+            <span>Deleting a Kubernetes object keeps its Azure identity unless you opt in to cleanup.</span>
           </li>
           <li>
             <strong>One anchored scope</strong>
-            <span>Subscription, resource group, and location cannot drift silently.</span>
+            <span>Each installation manages one subscription, resource group, and location, fixed at install time.</span>
           </li>
           <li>
-            <strong>No arbitrary adoption</strong>
-            <span>Ownership evidence gates every managed identity mutation.</span>
+            <strong>No silent takeover</strong>
+            <span>The operator never takes over a managed identity it did not create, and deletes only what it created.</span>
           </li>
         </ul>
       </section>
 
       <section className={styles.nextStep}>
         <p>New installation</p>
-        <h2>Start with prerequisites, finish with a live token exchange.</h2>
-        <Link to="/getting-started/installation">Install the operator →</Link>
+        <h2>From an empty resource group to a Pod with an Azure token.</h2>
+        <Link to="/getting-started/plan">Plan your installation →</Link>
       </section>
     </main>
   );

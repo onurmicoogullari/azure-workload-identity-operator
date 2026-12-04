@@ -1,34 +1,120 @@
 ---
-title: Telemetry
-description: Operate secured Prometheus metrics, JSON logs, and optional in-process OpenTelemetry tracing.
+title: Monitoring
+description: Scrape metrics, read logs, enable tracing, and decide what to alert on.
 ---
 
-# Telemetry
+# Monitoring
 
-The operator exposes secured controller-runtime Prometheus metrics, emits JSON logs to standard output, and can optionally export OpenTelemetry traces. Telemetry must never become a reconciliation or admission dependency.
+The operator writes JSON logs, exposes Prometheus metrics, and can export
+OpenTelemetry traces. None of these is required for it to work, and a broken
+telemetry backend never affects reconciliation or admission.
 
-## Logs
+## What to alert on
 
-Standard output is the canonical log path:
+The custom resources' `Ready` conditions are the most useful health signal.
+They reflect the whole chain, including Azure.
+
+| Alert | Why it matters | How to detect |
+| --- | --- | --- |
+| `OIDCIssuer/default` not ready for more than 15 minutes | Without a working issuer, no new identity becomes ready and key changes are not published | `Ready` condition, for example with kube-state-metrics custom resource state metrics or a scheduled check |
+| Any `WorkloadIdentity` not ready for more than 15 minutes | An application cannot get Azure tokens, or drift is not being repaired | Same |
+| Operator Deployment has no available replicas | Nothing is reconciled, and the validating webhook rejects changes to the custom resources | `kube_deployment_status_replicas_available` |
+| Webhook Deployment has no available replicas | Pods with the workload identity label cannot be created | `kube_deployment_status_replicas_available` in `microsoft-azure-workload-identity-webhook-system` |
+| Rising reconcile errors | Azure permission, quota, or connectivity problems | `controller_runtime_reconcile_errors_total` |
+| Operator client secret close to expiry | The operator stops working when it expires | Entra ID app registration credential expiry, outside the cluster |
+| Webhook certificate close to expiry (self-managed only) | Both webhooks fail closed when the certificate expires | Your PKI tooling |
+
+A quick manual check:
 
 ```bash
-kubectl logs \
-  --namespace azure-workload-identity-operator-system \
-  deployment/azure-workload-identity-operator-controller-manager \
-  --container manager
+kubectl get oidcissuer,workloadidentity --all-namespaces \
+  -o custom-columns='KIND:.kind,NAMESPACE:.metadata.namespace,NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,REASON:.status.conditions[?(@.type=="Ready")].reason'
 ```
-
-When a valid span is active, sampled or unsampled logs include `trace_id` and `span_id`. The process does not use the OpenTelemetry Logs SDK and does not duplicate logs over OTLP.
 
 ## Metrics
 
-Metrics are enabled by default on secured port 8443 and protected by Kubernetes authentication and authorization. The chart includes a metrics Service and optional monitoring resources in the repository configuration.
+The operator serves standard controller-runtime metrics over HTTPS on port
+8443, through the Service `azure-workload-identity-operator-metrics-service`.
+Useful series:
 
-Prometheus labels remain bounded. Kubernetes names, UIDs, and Azure resource identifiers can appear in logs or traces for correlation but are not added to Prometheus labels.
+| Metric | Meaning |
+| --- | --- |
+| `controller_runtime_reconcile_total{controller, result}` | Reconciliations per controller (`oidcissuer`, `workloadidentity`, `workloadidentityrecovery`) and result |
+| `controller_runtime_reconcile_errors_total{controller}` | Failed reconciliations |
+| `controller_runtime_reconcile_time_seconds` | Reconcile duration |
+| `workqueue_depth{name}` | Backlog per controller |
+| `leader_election_master_status` | `1` on the replica that currently leads |
 
-## Enable tracing
+Labels stay low-cardinality: object names, UIDs, and Azure IDs are never metric
+labels. Look them up in logs and traces instead.
 
-Tracing is disabled by default and requires no OpenTelemetry Operator, sidecar, DaemonSet, or bundled Collector.
+### Allow Prometheus to scrape
+
+The endpoint requires a Kubernetes bearer token that is allowed to `get` the
+`/metrics` URL. The chart creates the ClusterRole
+`azure-workload-identity-operator-metrics-reader` but does not bind it. Bind it
+to your Prometheus ServiceAccount:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: azure-workload-identity-operator-metrics-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: azure-workload-identity-operator-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: <prometheus-serviceaccount>
+    namespace: <prometheus-namespace>
+```
+
+The chart does not create a ServiceMonitor. With the Prometheus Operator, add
+one like this. The endpoint uses a self-signed certificate generated at
+startup, so certificate verification has to be skipped:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: azure-workload-identity-operator
+  namespace: azure-workload-identity-operator-system
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: azure-workload-identity-operator
+      control-plane: controller-manager
+  endpoints:
+    - port: https
+      path: /metrics
+      scheme: https
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        insecureSkipVerify: true
+```
+
+Adjust the authentication fields to what your Prometheus setup allows.
+
+## Logs
+
+Logs are JSON on standard output:
+
+```bash
+kubectl logs deployment/azure-workload-identity-operator-controller-manager \
+  --namespace azure-workload-identity-operator-system --container manager
+```
+
+Only the leader replica reconciles, so most messages come from one Pod; see
+[Troubleshooting](./troubleshooting.md#start-here) for how to find it. When
+tracing is enabled, log lines inside a traced operation include `trace_id` and
+`span_id`. Logs never contain tokens, client secrets, or authorization headers.
+
+## Tracing
+
+Tracing is off by default. When on, the operator exports traces directly over
+OTLP to an endpoint you choose. You do not need the OpenTelemetry Operator, a
+sidecar, or a bundled Collector.
 
 ```yaml
 telemetry:
@@ -37,12 +123,10 @@ telemetry:
 
 manager:
   extraEnv:
-    - name: OTEL_TRACES_EXPORTER
-      value: otlp
-    - name: OTEL_EXPORTER_OTLP_PROTOCOL
-      value: http/protobuf
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       value: https://otel-gateway.example.net:4318
+    - name: OTEL_EXPORTER_OTLP_PROTOCOL
+      value: http/protobuf          # or grpc, usually on port 4317
     - name: OTEL_EXPORTER_OTLP_HEADERS
       valueFrom:
         secretKeyRef:
@@ -50,9 +134,10 @@ manager:
           key: headers
 ```
 
-For OTLP/gRPC, use `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` and the receiver's gRPC endpoint, normally port 4317. Keep authorization headers in a Secret.
+Configuration uses the standard `OTEL_*` environment variables. Keep
+authentication headers in a Secret.
 
-For a private CA:
+If the collector uses a private CA, mount it and point the exporter at it:
 
 ```yaml
 manager:
@@ -69,37 +154,30 @@ manager:
       readOnly: true
 ```
 
-The generic hooks reject replacement of fixed operator variables, the webhook certificate volume, Azure startup-scope volume, and their mount paths.
+`extraEnv`, `extraVolumes`, and `extraVolumeMounts` cannot override the
+operator's own environment variables, certificate volume, or Azure scope
+volume.
 
-## Sampling and buffering
+### What is traced
 
-The default sampler is parent-based always-on. Supported standard sampler values are:
+Each reconciliation is a root span: `oidcissuer.reconcile`,
+`workloadidentity.reconcile`, or `workloadidentityrecovery.reconcile`. Child
+spans cover Kubernetes API calls, Azure SDK calls including retries, OIDC
+document generation, and admission webhook calls, which continue the API
+server's `traceparent`. Custom attributes use the
+`azure_workload_identity_operator.*` prefix. Spans never record tokens,
+secrets, request bodies, federated subjects, or audiences.
 
-- `always_on` and `always_off`;
-- `traceidratio`;
-- `parentbased_always_on` and `parentbased_always_off`; and
-- `parentbased_traceidratio`.
+### Sampling and failure behavior
 
-Ratio samplers require `OTEL_TRACES_SAMPLER_ARG` between 0 and 1.
+The default sampler is `parentbased_always_on`. Set `OTEL_TRACES_SAMPLER` to
+`always_on`, `always_off`, `traceidratio`, `parentbased_always_on`,
+`parentbased_always_off`, or `parentbased_traceidratio`. Ratio samplers need
+`OTEL_TRACES_SAMPLER_ARG` between 0 and 1.
 
-The batch processor queues up to 2,048 spans, exports at most 512 per batch, flushes every five seconds, and limits export and shutdown flushes to five seconds. A full queue drops spans instead of blocking the operator. Export errors are rate-limited to one JSON log entry per minute.
+Spans are buffered in memory: up to 2,048 queued, exported in batches of up to
+512 every five seconds. If the queue fills, new spans are dropped rather than
+slowing the operator. Export errors are logged at most once a minute. An
+invalid tracing configuration logs one error at startup and leaves tracing off.
 
-Invalid tracing configuration logs one startup error and leaves the process running with tracing disabled. Telemetry is not part of readiness or liveness.
-
-## Trace coverage
-
-Root reconciliation spans:
-
-```text
-oidcissuer.reconcile
-workloadidentity.reconcile
-workloadidentityrecovery.reconcile
-```
-
-Additional instrumentation covers initial Kubernetes state reads, OIDC document generation, Kubernetes REST traffic, Azure SDK operations and retries, and validating admission handlers continuing W3C `traceparent`.
-
-Custom attributes use the `azure_workload_identity_operator.*` namespace. Custom instrumentation never records request or response bodies, tokens, client secrets, authorization headers, federated subjects, or audiences.
-
-## Network failure behavior
-
-Allow egress to DNS and the selected OTLP endpoint when network policy is default-deny. An unreachable, slow, unauthorized, or invalid-TLS exporter must only cause rate-limited errors and dropped spans; reconciliation, admission, readiness, and liveness must remain healthy.
+With a default-deny network policy, allow egress to DNS and the OTLP endpoint.

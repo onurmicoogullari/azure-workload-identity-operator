@@ -124,8 +124,11 @@ h2 {
   line-height: 1.55;
 }
 
+/* Block display lets a table wider than the content column scroll inside its
+   own box instead of running under the table of contents. */
 .theme-doc-markdown table {
-  display: table;
+  display: block;
+  overflow-x: auto;
   width: 100%;
   font-size: 0.94rem;
 }

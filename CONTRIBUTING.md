@@ -28,7 +28,7 @@ describe:
 | Test selection and execution | [Testing guide][testing] and [test layout](test/README.md) |
 | Documentation content | [Documentation guide][documentation-guide] and [site workflow](docs/README.md) |
 | Helm chart source | [Chart maintenance](dist/chart/README.md) |
-| Architecture and durable decisions | [Architecture overview][architecture] and [decision records][decisions] |
+| Architecture | [Architecture overview][architecture] |
 
 ## Pull request expectations
 
@@ -53,7 +53,6 @@ together to reach the clearest and safest result.
 Thank you for taking the time to contribute.
 
 [architecture]: https://onurmicoogullari.github.io/azure-workload-identity-operator/architecture/overview/
-[decisions]: https://onurmicoogullari.github.io/azure-workload-identity-operator/architecture/decisions/
 [development]: https://onurmicoogullari.github.io/azure-workload-identity-operator/contributing/development/
 [documentation-guide]: https://onurmicoogullari.github.io/azure-workload-identity-operator/contributing/documentation/
 [testing]: https://onurmicoogullari.github.io/azure-workload-identity-operator/contributing/testing/

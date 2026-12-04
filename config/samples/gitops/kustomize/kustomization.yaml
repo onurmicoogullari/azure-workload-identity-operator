@@ -1,6 +1,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: azure-workload-identity-operator-system
+# No top-level namespace: helmCharts[].namespace sets the release namespace,
+# and the bundled webhook must stay in its fixed namespace.
 helmCharts:
   - name: azure-workload-identity-operator
     repo: oci://ghcr.io/onurmicoogullari/charts

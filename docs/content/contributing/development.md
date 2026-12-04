@@ -81,4 +81,4 @@ Do not remove Kubebuilder scaffold markers. Use Kubebuilder CLI commands when in
 - Secondary resources should be watched rather than polled alone.
 - Logs start with a capital letter, use active or clear past tense, name the object kind, and do not end with a period.
 
-Read the [architecture overview](../architecture/overview.md) before changing controller boundaries or ownership behavior. Add or supersede an ADR when a durable safety decision changes.
+Read the [architecture overview](../architecture/overview.md) before changing controller boundaries or ownership behavior.

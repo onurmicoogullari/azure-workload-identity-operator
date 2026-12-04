@@ -3,21 +3,15 @@ title: Security model
 description: Review trust boundaries, privileged operations, secrets, admission, network exposure, and residual risks.
 ---
 
+import useBaseUrl from '@docusaurus/useBaseUrl';
+
 # Security model
 
 The operator is a cluster-trusted controller with Azure infrastructure permissions. Its security model relies on explicit administrative boundaries, ownership evidence, narrow Secret reads, fail-closed admission, and an exclusive-writer operating model in Azure.
 
 ## Trust boundaries
 
-```mermaid
-flowchart LR
-    Admin[Cluster administrator] -->|OIDCIssuer + recovery| Operator
-    Team[Application team] -->|namespaced WorkloadIdentity| Operator
-    Operator -->|named GET only| Secrets[Signing-key Secrets]
-    Operator -->|platform identity| Azure[Azure installation scope]
-    Pod[Application Pod] -->|projected JWT| Entra[Microsoft Entra ID]
-    Public[Public internet / Entra] -->|read only| OIDC[OIDC blob container]
-```
+<img src={useBaseUrl('/img/diagrams/architecture-security.drawio.svg')} alt="Cluster administrators create OIDCIssuer and recovery objects and application teams create namespaced WorkloadIdentity objects for the operator. The operator reads signing-key Secrets by name only and uses its platform identity in the Azure installation scope. At runtime, Pods send projected tokens to Microsoft Entra ID, and the public internet can only read the OIDC blob container." />
 
 ## Privileged API surfaces
 

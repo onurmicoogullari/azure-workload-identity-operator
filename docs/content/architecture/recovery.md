@@ -3,6 +3,8 @@ title: Recovery protocol
 description: Understand the preflight, fencing, forward-only mutation, commit checkpoint, and cleanup protocol.
 ---
 
+import useBaseUrl from '@docusaurus/useBaseUrl';
+
 # Recovery protocol
 
 Recovery is a small distributed transaction across Kubernetes and Azure APIs that do not share a transaction manager. The protocol uses a persisted plan, Azure fencing tags, Kubernetes status checkpoints, and read verification to make retries safe.
@@ -17,27 +19,7 @@ Recovery is a small distributed transaction across Kubernetes and Azure APIs tha
 
 ## Protocol
 
-```mermaid
-sequenceDiagram
-    participant R as Recovery controller
-    participant K as Kubernetes API
-    participant A as Azure managed identity API
-
-    R->>K: Read recovery, target, issuer, ServiceAccount
-    R->>A: Inspect identity, tags, immutable IDs, all credentials
-    R->>K: Persist exact recovery plan
-    R->>K: Mark target RecoveryInProgress
-    R->>K: Set mutationStarted=true
-    R->>A: Add recovery UID + target UID fence tags
-    R->>A: Ensure planned federated credential
-    R->>K: Transfer or repair ServiceAccount
-    R->>K: Uncached re-read before commit
-    R->>A: Commit target owner UID and last recovery UID
-    R->>A: Read-verify ownership commit
-    R->>K: Persist commitVerified=true
-    R->>A: Clear in-progress fence tags
-    R->>K: Mark Complete=True and release target
-```
+<img src={useBaseUrl('/img/diagrams/architecture-recovery-protocol.drawio.svg')} alt="Recovery protocol in 14 steps across the recovery controller, the Kubernetes API, and the Azure managed identity API, grouped into preflight, fencing, forward-only changes, commit checkpoint, and finalize." />
 
 ## Preflight is non-mutating
 

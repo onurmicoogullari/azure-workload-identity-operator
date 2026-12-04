@@ -1,125 +1,161 @@
 ---
 title: Manage the OIDC issuer
-description: Publish OIDC documents, integrate OpenShift, inspect status, and safely hand off or delete the issuer.
+description: Inspect and operate OIDCIssuer/default, including OpenShift issuer management, handing the issuer back, and safe deletion.
 ---
 
 # Manage the OIDC issuer
 
-Create exactly one cluster-scoped `OIDCIssuer` named `default`. It represents the cluster's public token issuer and the Azure Storage resources used to publish its metadata.
+`OIDCIssuer/default` is the root of trust for every workload identity in the
+cluster. If its documents disappear or stop matching the cluster's signing
+keys, every application using workload identity loses access to Azure. This
+page covers day-2 operation. To create the issuer, see
+[Publish the cluster issuer](../getting-started/publish-issuer.md).
 
-## Configure publication on OpenShift
+## What the operator maintains
 
-The production acceptance path uses the OpenShift-managed public
-service-account signing key:
+| Resource | Details |
+| --- | --- |
+| Storage account | StorageV2, Standard LRS, Hot tier, HTTPS only, TLS 1.2 minimum, shared-key access disabled, anonymous blob read allowed |
+| Blob container | Anonymous read access to blobs, so Microsoft Entra ID can fetch them |
+| `.well-known/openid-configuration` | Discovery document: issuer URL, JWKS URL, supported algorithms |
+| `openid/v1/jwks` | Public keys from the active and, during rotation, retiring signing key |
+| `Authentication/cluster.spec.serviceAccountIssuer` | OpenShift only, when `spec.openShift.updateServiceAccountIssuer: true` |
 
-```yaml
-apiVersion: workloadidentity.azure.micosolutions.se/v1alpha1
-kind: OIDCIssuer
-metadata:
-  name: default
-spec:
-  azure:
-    storageAccountName: oidcexample123
-    blobContainerName: oidc
-  signingKey:
-    secretRef:
-      namespace: openshift-kube-apiserver
-      name: bound-service-account-signing-key
-      key: service-account.pub
-  openShift:
-    updateServiceAccountIssuer: true
-  deletionPolicy: Retain
-```
+Writes to the container use Entra ID authentication. Nothing secret is stored
+there: the operator only ever publishes public keys, even if you point it at a
+private key.
 
-The signing-key value can be a PEM-encoded PKIX public key or a PEM private key
-from which the operator derives the public key. Prefer public signer material
-so the operator never needs access to the private signing key. Supported public
-keys are RSA with `RS256` and P-256 ECDSA with `ES256`.
+Supported keys are RSA (published as `RS256`) and P-256 ECDSA (published as
+`ES256`), in PEM format, either as a public key or a private key from which the
+operator derives the public key. Prefer the public key so the operator never
+reads private key material.
 
-The controller creates or converges:
-
-- a StorageV2 account with HTTPS-only traffic, TLS 1.2 minimum, public blob support, and shared-key access disabled;
-- a public blob container; and
-- `.well-known/openid-configuration` and `openid/v1/jwks` JSON blobs.
-
-It authenticates blob uploads with Microsoft Entra ID.
-
-### Non-OpenShift compatibility preview
-
-There is no portable Kubernetes Secret name for the service-account signer.
-Use the distribution's supported mechanism to expose a public signing key,
-point `spec.signingKey.secretRef` to that exact Secret and key, and configure
-the API server's service-account issuer through the platform-supported path.
-Omit `spec.openShift` or keep `updateServiceAccountIssuer: false`.
-
-## Understand OpenShift issuer management
-
-Set:
-
-```yaml
-spec:
-  openShift:
-    updateServiceAccountIssuer: true
-```
-
-The controller captures the previous `Authentication/cluster.spec.serviceAccountIssuer`, sets it to the public issuer URL, waits for the kube-apiserver rollout, and continuously reconciles drift. Existing `oc` sessions can temporarily fail while authentication components roll.
-
-On Kubernetes distributions without the OpenShift Authentication API, leave this field disabled and use the platform's supported issuer configuration.
-
-## Inspect status
+## Check status
 
 ```bash
-kubectl get oidcissuer/default -o yaml
+kubectl get oidcissuer default
+kubectl get oidcissuer default -o yaml
 ```
 
-Important fields:
+| Status field | Meaning |
+| --- | --- |
+| `issuerURL` | The public issuer URL. Every federated credential uses exactly this value. |
+| `conditions[type=Ready]` | `True` with reason `Published` when documents and the optional OpenShift setting are up to date. |
+| `signingKeys` | Each published key's ID (`kid`), algorithm, and state (`Active` or `Retiring`). |
+| `azureResources` | Azure resource IDs of the resource group, Storage account, and container. |
+| `previousServiceAccountIssuer` | OpenShift only: the issuer value before the operator changed it. You need it to hand the issuer back. |
+| `observedGeneration` | Matches `metadata.generation` once the latest spec has been processed. |
 
-- `status.issuerURL`: exact issuer used in every federated credential;
-- `status.azureResources`: resource IDs observed during publication;
-- `status.signingKeys`: key IDs, algorithms, and `Active` or `Retiring` state;
-- `status.previousServiceAccountIssuer`: captured OpenShift restoration value;
-- `status.observedGeneration`: latest handled spec generation; and
-- `status.conditions[type=Ready]`: current reconciliation result.
+## Refresh and change behavior
 
-The default refresh interval is five minutes. A spec update reconciles immediately; Secret data changes are observed at the next periodic refresh because the operator deliberately does not watch Secrets cluster-wide.
+- A change to the `OIDCIssuer` spec is applied immediately.
+- A change to a signing-key Secret is picked up at the next refresh, every five
+  minutes by default (`manager.refreshIntervals.oidcIssuer`). The operator only
+  has permission to read Secrets by name, not to watch them, so it cannot react
+  to Secret changes instantly.
+- On OpenShift, a change to `Authentication/cluster` is noticed immediately and
+  reverted to the issuer URL while management is enabled.
+- `spec.azure` cannot be changed after creation, because the issuer URL is
+  baked into every federated credential.
 
-## Hand off the OpenShift issuer
+## OpenShift issuer management
 
-Before decommissioning the issuer, stop the operator from reconciling the OpenShift setting.
+With `spec.openShift.updateServiceAccountIssuer: true`, the operator:
 
-1. Record `.status.previousServiceAccountIssuer`. A present empty string is a valid captured value.
-2. Set `spec.openShift.updateServiceAccountIssuer: false` in the source of truth.
-3. Wait until `status.observedGeneration` equals the new `metadata.generation`.
-4. Confirm the field remains false and the generation has not changed.
-5. Restore `Authentication/cluster.spec.serviceAccountIssuer`.
-6. Wait until `kube-apiserver`, `authentication`, and `openshift-apiserver` are Available and not Progressing or Degraded.
-7. Verify newly minted service-account tokens no longer carry the operator issuer.
+1. records the current `Authentication/cluster.spec.serviceAccountIssuer` in
+   `status.previousServiceAccountIssuer` (an empty string is a valid recorded
+   value);
+2. sets it to the issuer URL;
+3. waits for the `kube-apiserver` rollout to finish; and
+4. keeps it set. If someone changes it, the operator changes it back.
 
-```bash
-generation="$(
-  oc patch oidcissuer default --type=merge \
-    -p '{"spec":{"openShift":{"updateServiceAccountIssuer":false}}}' \
-    -o jsonpath='{.metadata.generation}'
-)"
+Because of point 4, you cannot simply edit `Authentication/cluster` to move
+away from the operator's issuer. Use the handoff procedure below.
 
-oc wait oidcissuer/default \
-  --for=jsonpath='{.status.observedGeneration}'="$generation" \
-  --timeout=10m
-```
+On clusters without the OpenShift `Authentication` API, leave this field unset
+and configure the API server's issuer through the distribution.
 
-:::warning GitOps ownership
-Change the declarative source first or suspend its reconciler. Otherwise it can re-enable issuer management during the handoff.
-:::
+## Hand the issuer back to OpenShift
 
-## Delete safely
+Do this before decommissioning the operator, or whenever the cluster should
+stop using the operator's issuer. Afterward, workload identities stop working
+unless you configure another issuer.
 
-Deletion remains blocked while:
+1. Record the previous issuer:
 
-- any `WorkloadIdentity` exists;
-- the cluster still mints service-account tokens with this issuer;
-- the token-issuer guard is unavailable; or
-- OpenShift still reports this issuer URL.
+   ```bash
+   oc get oidcissuer default -o jsonpath='{.status.previousServiceAccountIssuer}{"\n"}'
+   ```
 
-With `deletionPolicy: Delete`, the controller deletes only an operator-created Storage account. It never deletes the shared resource group or an adopted account.
+2. Turn off issuer management, in Git if the object is managed by GitOps, and
+   wait until the operator has processed the change:
 
-See [Key rotation](./key-rotation.md) and [OIDCIssuer reference](../reference/oidcissuer.md).
+   ```bash
+   generation="$(
+     oc patch oidcissuer default --type=merge \
+       -p '{"spec":{"openShift":{"updateServiceAccountIssuer":false}}}' \
+       -o jsonpath='{.metadata.generation}'
+   )"
+
+   oc wait oidcissuer/default \
+     --for=jsonpath='{.status.observedGeneration}'="$generation" \
+     --timeout=10m
+   ```
+
+3. Check the field is still `false`. If a GitOps tool turned it back on, fix
+   the source and repeat step 2.
+4. Restore the previous value (use `""` if the recorded value was empty):
+
+   ```bash
+   oc patch authentication.config.openshift.io cluster --type=merge \
+     -p '{"spec":{"serviceAccountIssuer":"<previous value>"}}'
+   ```
+
+5. Wait for `kube-apiserver`, `authentication`, and `openshift-apiserver` to
+   report `Available=True`, `Progressing=False`, `Degraded=False`.
+6. Restart Pods that still hold tokens from the operator's issuer. Running Pods
+   keep their current token until the kubelet rotates it, which can take tens
+   of minutes, and the API server can reject those tokens in the meantime.
+   Restart at least the operator, because deleting the `OIDCIssuer` calls its
+   webhook, which uses the operator's own token:
+
+   ```bash
+   oc rollout restart deployment/azure-workload-identity-operator-controller-manager \
+     --namespace azure-workload-identity-operator-system
+   oc rollout status deployment/azure-workload-identity-operator-controller-manager \
+     --namespace azure-workload-identity-operator-system
+   ```
+
+   If the OpenShift console or `oc login` reports `Unauthorized` afterwards,
+   restart the Pod in `openshift-oauth-apiserver` too.
+7. Check that new tokens no longer carry the operator's issuer, as in
+   [Publish the cluster issuer](../getting-started/publish-issuer.md#3-verify-the-published-documents).
+
+## Delete the issuer
+
+The operator refuses to delete `OIDCIssuer/default` while it is still in use.
+The validating webhook rejects `kubectl delete` (and a GitOps prune) with a
+`Forbidden` error as long as:
+
+- any `WorkloadIdentity` exists in the cluster;
+- newly issued service-account tokens still carry this issuer URL;
+- the operator cannot check which issuer new tokens carry; or
+- OpenShift's `Authentication/cluster` still points at this URL.
+
+The error message names the blocking condition. The finalizer repeats the same
+checks, so if a deletion gets past admission anyway, for example because the
+webhook was unavailable, the object stays in `Terminating` with a `Ready=False`
+reason such as `BlockedByWorkloadIdentities` until the checks pass.
+
+So the order is: delete all `WorkloadIdentity` objects, hand the issuer back
+(OpenShift) or reconfigure the API server, then delete the `OIDCIssuer`.
+
+With `deletionPolicy: Retain`, the Storage account stays and continues to serve
+the documents. With `Delete`, the operator deletes the Storage account if it
+created it. It never deletes the resource group.
+
+## Related
+
+- [Rotate signing keys](./key-rotation.md)
+- [`OIDCIssuer` reference](../reference/oidcissuer.md)
+- [Full decommission procedure](./upgrades-and-uninstall.md#remove-the-operator-permanently)
