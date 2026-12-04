@@ -1,36 +1,44 @@
 ---
 title: Ownership and lifecycle
-description: Understand retention, ownership evidence, adoption, deletion, and the immutable Azure scope boundary.
+description: Understand how the operator decides what it owns, what happens on deletion, and why retained identities need recovery.
 ---
 
 # Ownership and lifecycle
 
-The operator treats external-resource deletion as a privileged consequence of verified ownership. Kubernetes object existence alone is not enough evidence to delete Azure resources.
+The operator deletes an Azure resource only when it can prove it created it,
+and it changes a managed identity only when it can prove it owns it. A
+Kubernetes object existing with a matching name is not enough. This page
+explains the evidence it uses and what that means for deletion.
+
+The issuer's Storage account is the one exception to "never take over". If an
+account with the configured name already exists in the resource group, the
+operator adopts it: it tags it, disables shared-key access, allows anonymous
+blob read, and sets the container to public blob access. It never deletes an
+adopted account. Always give the `OIDCIssuer` a new, unused account name.
 
 ## Retain is the default
 
-Both `OIDCIssuer` and `WorkloadIdentity` default to:
+`OIDCIssuer` and `WorkloadIdentity` default to `deletionPolicy: Retain`.
+Deleting the Kubernetes object leaves the Azure resources in place.
 
-```yaml
-spec:
-  deletionPolicy: Retain
-```
+The reason is blast radius. Kubernetes objects disappear easily: a namespace is
+deleted, a GitOps tool prunes, someone runs the wrong `kubectl delete`. Azure
+identities carry role assignments that took effort to set up, and an issuer is
+needed for as long as any token signed for it is valid. Losing them by
+accident is far worse than cleaning up a leftover identity later.
 
-With `Retain`, the controller removes its finalizer and leaves external resources in place. This is the safest default for identity infrastructure because an accidental Kubernetes deletion should not immediately remove an Azure identity or issuer.
+With `deletionPolicy: Delete`, cleanup still only touches what the operator
+created and still owns:
 
-With `Delete`, cleanup remains ownership-aware:
-
-| Resource | Deleted when requested | Always retained |
+| Object deleted | Removed | Always kept |
 | --- | --- | --- |
-| `OIDCIssuer` | Storage account created by this `OIDCIssuer` | Adopted storage account and shared resource group |
-| `WorkloadIdentity` | Managed identity owned by the current object UID and operator-created ServiceAccount | Adopted ServiceAccount, shared resource group, and retained identity owned by an earlier object UID |
-
-Federated credentials are children of managed identities and disappear with an operator-created parent identity.
+| `OIDCIssuer` | The Storage account, if the operator created it | A Storage account that existed before and was adopted; the resource group |
+| `WorkloadIdentity` | The managed identity and its federated credential, if the operator created the identity for this exact object; the ServiceAccount, if the operator created it | An adopted ServiceAccount; an identity owned by an earlier object; the resource group |
 
 ## Azure ownership tags
 
-Taggable top-level resources that the operator converges—Storage accounts and
-user-assigned managed identities—use common tags:
+The operator tags the Storage account and every managed identity it creates or
+manages:
 
 ```text
 managed-by=azure-workload-identity-operator
@@ -38,46 +46,97 @@ operator-api-group=workloadidentity.azure.micosolutions.se
 created-by-operator=true|false
 ```
 
-Issuer storage also carries `oidc-issuer-uid`. Managed identities carry:
+`created-by-operator=false` marks a Storage account that existed before the
+`OIDCIssuer` and was adopted. Managed identities are never adopted; the
+operator only manages identities it created.
+
+Storage accounts also carry `oidc-issuer-uid`. Managed identities also carry:
 
 ```text
-workload-identity-uid=<Kubernetes object UID>
-workload-identity-key=<SHA-256 of namespace/name>
+workload-identity-uid=<UID of the owning WorkloadIdentity>
+workload-identity-key=<SHA-256 of "<namespace>/<name>">
 ```
 
-The stable logical key distinguishes “the same named intent recreated” from an unrelated identity. The UID prevents a recreated custom resource from silently taking over retained Azure state.
+The two values answer different questions:
 
-The shared resource group is neither owned nor tagged by the operator. Blob
-containers and federated identity credentials do not receive these tags;
-their safety boundary comes from the verified parent Storage account or
-managed identity plus their exact configured name and properties. Do not use a
-tag inventory alone to infer ownership of every child resource.
+- **`workload-identity-key`** says *which logical identity* this is. It is the
+  same for any `WorkloadIdentity` with that namespace and name, including a
+  re-created one.
+- **`workload-identity-uid`** says *which exact Kubernetes object* owns it.
+  Every re-created object gets a new UID.
 
-## ServiceAccount creation and adoption
+During recovery, the operator adds temporary `workload-identity-recovery-uid`
+and `workload-identity-recovery-target-uid` tags, and afterwards keeps a
+`workload-identity-last-recovery-uid` tag as an audit trail.
 
-Before the relationship is established, the operator:
+The resource group is never tagged. Blob containers and federated credentials
+are not tagged either; the operator trusts them through their tagged parent
+resource and their exact names.
 
-- creates the configured ServiceAccount if it does not exist; or
-- adopts an existing ServiceAccount only when it has no Azure client or tenant annotations and no conflicting operator ownership labels.
+To find everything the operator manages in Azure:
 
-It persists `Created` or `Adopted` in `status.serviceAccountProvenance`. Later ServiceAccount recreation does not change that decision. A `Created` ServiceAccount remains eligible for deletion under `deletionPolicy: Delete`; an `Adopted` one remains retained.
+```bash
+az resource list \
+  --resource-group "$AZURE_RESOURCE_GROUP" \
+  --query "[?tags.\"managed-by\"=='azure-workload-identity-operator'].{name:name, type:type, workloadIdentity:tags.\"workload-identity-uid\"}" \
+  --output table
+```
 
-## Managed identities are exclusive
+Do not edit or remove these tags. They are what lets the operator tell its own
+resources apart from others.
 
-The Azure managed identity API exposes create-or-update without a create-only or resource-ETag precondition. The supported model therefore requires the operator to be the only Azure writer creating or changing its deterministic identities.
+## What happens when ownership does not match
 
-Normal reconciliation never retags or transfers an identity whose ownership evidence points elsewhere. It reports either:
+When the operator finds a managed identity with the expected name, it compares
+the tags with the `WorkloadIdentity`:
 
-- `AzureResourceOwnershipConflict` for unrelated or incomplete ownership; or
-- `RecoveryRequired` when the logical key matches but the stored UID belongs to an earlier instance.
+| Tags show | Result |
+| --- | --- |
+| This object's key and UID | Normal reconciliation |
+| This object's key, but an older UID, created by the operator | `RecoveryRequired`: no changes until a cluster admin runs [recovery](../guides/recovery.md) |
+| Anything else, such as no tags, another key, or partial tags | `AzureResourceOwnershipConflict`: no changes |
 
-Only [controlled recovery](../guides/recovery.md) can perform the second transfer.
-Deleting the recreated custom resource does not bypass that boundary: even
-with `deletionPolicy: Delete`, `RecoveryRequired` preserves the earlier
-instance's Azure resources and allows only the recreated object to finalize.
+The operator does not "fix" tags on its own. Taking over an identity silently
+would hand its existing role assignments to whoever created the new object.
 
-## Azure scope cannot drift
+## The operator must be the only writer
 
-The Helm release records subscription ID, resource group name, and location in an immutable retained ConfigMap. Every manager Pod validates the mounted anchor before creating Azure or Kubernetes clients.
+Azure's managed identity API has no "create only if absent" or version check
+for the operations the operator uses. If another tool changes the same
+identities between the operator's read and write, the operator cannot detect
+it. So the supported model is: nothing else writes to the managed identities
+and federated credentials in the operator's resource group. Enforce this with
+Azure RBAC on the resource group. Tags are evidence, not access control.
 
-This makes failure safe across Helm, rendered YAML, and GitOps tools where template-time lookup may not observe live state. To change scope, create a deliberate migration plan and a separately anchored installation; do not delete the ConfigMap as an ordinary upgrade technique.
+## ServiceAccount ownership
+
+For ServiceAccounts, the operator records how the relationship started in
+`status.serviceAccountProvenance`:
+
+- **`Created`**: the ServiceAccount did not exist and the operator created it.
+  `deletionPolicy: Delete` deletes it.
+- **`Adopted`**: it existed and had no Azure annotations. It is never deleted
+  by the operator.
+
+The record is stable. If a `Created` ServiceAccount is deleted and recreated,
+the operator recreates it and it stays `Created`.
+
+## The Azure scope is part of the installation
+
+The subscription, resource group, and location are fixed at install time and
+stored in a retained, immutable ConfigMap. See
+[Why the Azure scope cannot change](../guides/upgrades-and-uninstall.md#why-the-azure-scope-cannot-change).
+
+## Lifecycle at a glance
+
+```mermaid
+stateDiagram-v2
+    [*] --> Ready: create WorkloadIdentity
+    Ready --> Ready: periodic refresh repairs drift
+    Ready --> Gone: delete, Delete policy
+    Ready --> Retained: delete, Retain policy
+    Retained --> RecoveryRequired: create same namespace/name again
+    RecoveryRequired --> Ready: WorkloadIdentityRecovery completes
+    Retained --> [*]: delete identity in Azure manually
+    Gone --> [*]
+```
