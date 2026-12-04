@@ -1,57 +1,117 @@
 ---
 title: What the operator does
-description: Understand the problem the operator solves, its support boundary, and the resources it manages.
+description: Learn what problem the operator solves, what it manages for you, and what stays your responsibility.
 ---
 
 # What the operator does
 
-The Azure Workload Identity Operator creates and maintains the trust path that lets a Kubernetes Pod authenticate to Azure without carrying a client secret.
+The Azure Workload Identity Operator lets Pods in your cluster authenticate to
+Azure without client secrets. You install it once per cluster. After that,
+application teams request an Azure identity by creating one small Kubernetes
+object, and the operator builds and maintains everything Azure needs to trust
+that Pod.
 
-It joins four pieces of state:
+## The problem it solves
 
-1. a Kubernetes service-account token issuer;
-2. public OpenID Connect (OIDC) discovery and JSON Web Key Set (JWKS) documents;
-3. an Azure user-assigned managed identity and federated identity credential; and
-4. a Kubernetes ServiceAccount annotated for the Azure Workload Identity mutating webhook.
+Applications that call Azure (Key Vault, Storage, Service Bus, and so on) need
+an Azure identity. The traditional answer is a Service Principal with a client
+secret stored in a Kubernetes Secret. Those secrets expire, leak, and have to be
+rotated by hand.
 
-## Why use an operator
+[Microsoft Entra Workload ID](https://learn.microsoft.com/entra/workload-id/workload-identities-overview)
+removes the secret. A Pod presents the short-lived token that Kubernetes already
+gives it, and Microsoft Entra ID exchanges it for an Azure access token. For
+that exchange to work, several pieces must exist and agree with each other:
 
-Azure workload identity spans Kubernetes and Azure. A manually assembled integration can drift on either side: the ServiceAccount can be recreated, a federated credential can change, signing keys can rotate, or an Azure resource can outlive the Kubernetes object that once owned it.
+1. Microsoft Entra ID must be able to verify tokens from your cluster. That
+   requires your cluster's public signing keys to be published at a public URL
+   (an *OIDC issuer*).
+2. An Azure *user-assigned managed identity* must exist for the application.
+3. That identity needs a *federated identity credential* that says "trust
+   tokens from this issuer for this Kubernetes ServiceAccount".
+4. The Kubernetes ServiceAccount must carry the identity's client ID, and Pods
+   must receive the token and Azure settings when they start.
 
-The operator continuously reconciles those boundaries. It also records ownership evidence before it changes or deletes external resources.
+AKS provides the issuer (step 1) and the Pod injection part of step 4 for
+you. On OpenShift and other self-managed clusters,
+you would otherwise build all four by hand, and keep them correct as clusters,
+keys, and teams change. The operator does all four and keeps repairing them.
+
+[How it works](./how-it-works.md) explains the token exchange step by step.
+
+## What you get
+
+| You create | The operator creates and maintains |
+| --- | --- |
+| One `OIDCIssuer` per cluster | An Azure Storage account and container that publish your cluster's OIDC discovery document and public keys. On OpenShift, it can also point the cluster's service-account issuer at that URL. |
+| One `WorkloadIdentity` per application | An Azure managed identity, its federated identity credential, and a correctly annotated Kubernetes ServiceAccount. |
+
+The Helm chart also installs Microsoft's
+[Azure Workload Identity mutating webhook](https://azure.github.io/azure-workload-identity/docs/).
+The webhook injects the token file and Azure environment variables into Pods
+that opt in, so application code can use the standard Azure SDK
+`DefaultAzureCredential` without changes.
+
+A third resource, `WorkloadIdentityRecovery`, exists for one rare situation:
+reconnecting a recreated `WorkloadIdentity` to an Azure identity that was kept
+after its original object was deleted. Most installations never use it.
+
+## A typical setup
 
 ```mermaid
 flowchart LR
-    app[Application Pod] -->|projected token| sa[Kubernetes ServiceAccount]
-    sa -->|issuer + subject| fic[Azure federated credential]
-    issuer[OIDCIssuer] -->|publishes| oidc[Discovery + JWKS]
-    oidc -->|verifies token| entra[Microsoft Entra ID]
-    fic --> entra
-    entra -->|access token| app
+    subgraph platform[Platform team, once per cluster]
+      install[Install Helm chart] --> issuer[Create OIDCIssuer]
+    end
+    subgraph app[Application team, per application]
+      wi[Create WorkloadIdentity] --> role[Grant Azure roles to its principal]
+      role --> pod[Run Pods with the label<br/>azure.workload.identity/use]
+    end
+    issuer --> wi
 ```
 
-## The three custom resources
+1. The platform team prepares an Azure resource group and a Service Principal
+   for the operator, installs the chart, and creates the cluster's `OIDCIssuer`.
+2. An application team creates a `WorkloadIdentity` in its namespace.
+3. Someone with rights on the target Azure resource grants the new managed
+   identity the roles the application needs, such as **Key Vault Secrets User**
+   on one vault.
+4. The application's Pods use the ServiceAccount and opt in with one label.
 
-| Resource | Scope | Responsibility |
-| --- | --- | --- |
-| `OIDCIssuer` | Cluster | Publishes discovery and JWKS documents and can hand the issuer URL to OpenShift. Exactly one supported instance exists, named `default`. |
-| `WorkloadIdentity` | Namespace | Reconciles one managed identity, one federated credential, and one logical ServiceAccount relationship. |
-| `WorkloadIdentityRecovery` | Cluster | Explicitly transfers a retained operator-created managed identity to a recreated `WorkloadIdentity`. |
+## What stays your responsibility
 
-Read [Resource model](../concepts/resource-model.md) for the detailed relationships.
+The operator manages identity plumbing. It deliberately does not:
 
-## Support boundary
+- **Grant application permissions.** It never creates Azure role assignments.
+  You decide what each managed identity may access.
+- **Create its own Azure credentials.** You create the operator's Service
+  Principal and its role assignments before installing.
+- **Rotate the cluster's signing keys.** It publishes the keys your platform
+  already uses, including an old and a new key during a rotation.
+- **Delete Azure resources by default.** Deleting a Kubernetes object keeps its
+  Azure resources unless you opt in to deletion with `deletionPolicy: Delete`.
 
-The project is OpenShift-first. OpenShift 4.22.8 is the required production acceptance target. Chart lifecycle and admission are also tested on Kind, but the complete issuer and Azure token-exchange path is not yet covered end to end on vanilla Kubernetes. Other distributions are therefore compatibility preview.
+## Safety defaults worth knowing up front
 
-See [Compatibility and support](../operations/compatibility.md) before choosing a production target.
+- **Azure scope is fixed at install time.** One installation manages one
+  subscription, resource group, and location. You cannot change them with a
+  normal `helm upgrade`.
+- **Managed identities are never taken over.** The operator tags the
+  identities it creates and refuses to modify or delete one whose tags show
+  another owner.
+- **The issuer cannot be deleted while it is in use.** The API server rejects
+  the deletion while any `WorkloadIdentity` remains or the cluster still issues
+  tokens with that issuer URL.
 
-## Safety properties
+## Supported platforms
 
-- **Retention is the default.** Deleting a custom resource leaves its Azure resources unless `deletionPolicy: Delete` was selected.
-- **Azure scope is installation identity.** One installation owns one subscription, resource group, and location; a retained immutable ConfigMap prevents silent scope changes.
-- **Managed identities are exclusive.** Normal reconciliation never arbitrarily adopts or transfers an existing managed identity.
-- **Recovery is explicit and fenced.** Ownership transfer uses the cluster-scoped recovery API and becomes forward-only after the first external mutation.
-- **Issuer removal is guarded.** The `OIDCIssuer` cannot disappear while workload identities still depend on it or the cluster still mints tokens with its issuer URL.
+OpenShift is the primary target. The full path from install to Azure token is
+tested on OpenShift. Other Kubernetes distributions work for installation and
+admission but the full Azure token path is not yet tested end to end, so treat
+them as a preview. Only Azure Public Cloud is supported. See
+[Compatibility](../operations/compatibility.md) for details.
 
-Continue with [Installation](./installation.md), or go directly to the [architecture overview](../architecture/overview.md).
+## Next step
+
+Read [How it works](./how-it-works.md) to understand the trust chain, or go
+straight to [Plan your installation](./plan.md).

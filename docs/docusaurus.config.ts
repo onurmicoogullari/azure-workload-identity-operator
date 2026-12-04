@@ -74,13 +74,13 @@ const config: Config = {
       items: [
         {
           type: 'doc',
-          docId: 'getting-started/installation',
+          docId: 'getting-started/overview',
           position: 'left',
-          label: 'Install',
+          label: 'Get started',
         },
         {
           type: 'doc',
-          docId: 'guides/workload-identity',
+          docId: 'guides/onboard-teams',
           position: 'left',
           label: 'Guides',
         },

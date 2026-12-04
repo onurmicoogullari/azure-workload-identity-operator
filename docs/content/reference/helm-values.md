@@ -109,8 +109,8 @@ webhook subchart. The default is `certManager`.
 
 The provider choice is shared, but the `operator` and
 `azureWorkloadIdentity` settings are separate because the webhook servers use
-different certificates in different namespaces. Follow the
-[provider-specific installation guides](../getting-started/installation.md#choose-an-admission-certificate-provider)
+different certificates in different namespaces. See
+[Webhook certificates](../guides/webhook-certificates.md)
 for prerequisites, configuration, and verification.
 
 | Value | Default | Description |

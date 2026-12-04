@@ -8,9 +8,12 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: [
         'getting-started/overview',
+        'getting-started/how-it-works',
+        'getting-started/plan',
+        'getting-started/prepare-azure',
         'getting-started/installation',
+        'getting-started/publish-issuer',
         'getting-started/quickstart',
-        'getting-started/verify',
       ],
     },
     {
@@ -19,15 +22,17 @@ const sidebars: SidebarsConfig = {
       items: [
         'concepts/resource-model',
         'concepts/ownership-and-lifecycle',
-        'concepts/authentication',
       ],
     },
     {
       type: 'category',
-      label: 'Guides',
+      label: 'Platform guides',
       items: [
-        'guides/oidc-issuer',
+        'guides/onboard-teams',
         'guides/workload-identity',
+        'guides/oidc-issuer',
+        'guides/webhook-certificates',
+        'guides/operator-credentials',
         'guides/key-rotation',
         'guides/recovery',
         'guides/gitops',
@@ -38,10 +43,10 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'Operations',
       items: [
-        'operations/compatibility',
-        'operations/permissions',
-        'operations/telemetry',
         'operations/troubleshooting',
+        'operations/telemetry',
+        'operations/permissions',
+        'operations/compatibility',
       ],
     },
     {
