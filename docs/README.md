@@ -46,6 +46,10 @@ while their parents require older releases:
   use 7.1.3 or later to address code execution, denial of service, and XSS
   advisories.
 - `sockjs` requires `uuid` 8; use the patched CommonJS-compatible 11.1.1 release.
+- `sockjs` requires `websocket-driver` 0.7; use 0.8.3 or later to address
+  message corruption, denial of service, and memory exhaustion advisories. Only
+  `webpack-dev-server` depends on SockJS, and Docusaurus keeps its default `ws`
+  transport, so SockJS is never loaded.
 - The cssnano 6 plugins used by Docusaurus require `postcss-selector-parser` 6;
   use 7.1.6 or later to address quadratic selector parsing.
 - `@docusaurus/core` requires `tinypool` 1; use 2.1.2 or later to address
@@ -56,7 +60,7 @@ while their parents require older releases:
 
 Remove each override once its parent dependencies require patched versions.
 Validate changes with a clean `npm ci`, the checks above, and a local development
-server smoke test, since the SockJS override affects development tooling.
+server smoke test, since the SockJS overrides affect development tooling.
 
 Documentation content lives in `content/`; navigation lives in `sidebars.ts`.
 See `content/contributing/documentation.md` for writing and review guidance.
