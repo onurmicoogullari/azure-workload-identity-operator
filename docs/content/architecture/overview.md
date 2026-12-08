@@ -3,45 +3,15 @@ title: Architecture overview
 description: See the runtime topology, controller boundaries, watch relationships, and external integrations.
 ---
 
+import useBaseUrl from '@docusaurus/useBaseUrl';
+
 # Architecture overview
 
 The operator is one controller-runtime manager with three reconcilers and three validating webhooks. It coordinates Kubernetes state with Azure Resource Manager, Azure Storage, public OIDC documents, and—in OpenShift—the cluster Authentication API.
 
 ## Runtime topology
 
-```mermaid
-flowchart TB
-    subgraph Cluster[OpenShift or Kubernetes cluster]
-      API[Kubernetes API]
-      CM[Controller manager<br/>2 replicas, leader elected]
-      VW[Validating webhooks]
-      MW[Bundled Azure Workload<br/>Identity mutating webhook]
-      SA[ServiceAccounts + Pods]
-      AUTH[OpenShift Authentication API]
-      API --> CM
-      API --> VW
-      API --> MW
-      CM --> API
-      CM --> AUTH
-      CM --> SA
-      MW --> SA
-    end
-
-    subgraph Azure[Azure installation scope]
-      RG[Shared resource group]
-      ST[Storage account]
-      UAMI[Managed identities]
-      FIC[Federated credentials]
-      RG --> ST
-      RG --> UAMI
-      UAMI --> FIC
-    end
-
-    CM -->|DefaultAzureCredential| Azure
-    CM -->|OIDC JSON| ST
-    ST -->|public HTTPS| Entra[Microsoft Entra ID]
-    FIC --> Entra
-```
+<img src={useBaseUrl('/img/diagrams/architecture-overview.drawio.svg')} alt="Inside the cluster, the Kubernetes API talks to the validating webhooks, the bundled Azure Workload Identity webhook, and the controller manager, which manages ServiceAccounts, Pods, and the OpenShift Authentication API. The controller manager writes OIDC documents to the Storage account and manages identities and federated credentials in Azure, which Microsoft Entra ID trusts." />
 
 ## Process composition
 

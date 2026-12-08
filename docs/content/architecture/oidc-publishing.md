@@ -3,34 +3,15 @@ title: OIDC publication and issuer handoff
 description: Understand document generation, storage convergence, signing-key overlap, and OpenShift issuer control.
 ---
 
+import useBaseUrl from '@docusaurus/useBaseUrl';
+
 # OIDC publication and issuer handoff
 
 The issuer controller turns a cluster signing-key reference into a stable public OIDC issuer under an Azure Blob container.
 
 ## Reconciliation flow
 
-```mermaid
-sequenceDiagram
-    participant K as Kubernetes API
-    participant C as OIDCIssuer controller
-    participant A as Azure Resource Manager
-    participant B as Azure Blob data plane
-    participant O as OpenShift Authentication
-
-    C->>K: Read OIDCIssuer/default
-    C->>A: Ensure resource group
-    C->>A: Get/create/converge Storage account
-    C->>A: Get/create/converge public container
-    C->>K: Named GET active and retiring key Secrets
-    C->>C: Parse keys and generate discovery + JWKS
-    C->>B: Upload both JSON documents with Entra auth
-    opt OpenShift management enabled
-      C->>O: Capture previous issuer
-      C->>O: Set public issuer URL
-      C->>O: Wait for kube-apiserver rollout
-    end
-    C->>K: Patch status Ready=True
-```
+<img src={useBaseUrl('/img/diagrams/architecture-oidc-publishing.drawio.svg')} alt="OIDC publication sequence: the OIDCIssuer controller reads its object, ensures the resource group, Storage account, and container, reads the key Secrets, generates the documents, uploads them, optionally updates the OpenShift issuer, and sets Ready=True." />
 
 ## Storage contract
 

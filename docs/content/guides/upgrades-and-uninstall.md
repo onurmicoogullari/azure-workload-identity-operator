@@ -1,103 +1,79 @@
 ---
 title: Upgrade, roll back, and uninstall
-description: Preserve CRDs, custom resources, scope identity, and external state through chart lifecycle operations.
+description: Upgrade the chart safely, roll back, reinstall without losing state, move the release, and remove the operator for good.
 ---
 
 # Upgrade, roll back, and uninstall
 
-The chart is designed so a Helm release can be upgraded, removed, and reinstalled without silently deleting custom resources or changing the Azure scope they govern.
+The chart is built so that Helm operations never silently delete identities or
+change the Azure scope. Uninstalling the chart leaves your custom resources and
+Azure resources in place, and a reinstall picks them up again.
 
 ## Upgrade
 
-1. Read the release notes and inspect changed chart values.
-2. Pull and render the exact target chart.
-3. Review CRD schema changes and all cluster-scoped resources.
-4. Confirm the configured Azure subscription, resource group, and location exactly match the retained startup ConfigMap.
-5. Upgrade without replacing CRDs or the anchor.
-6. Wait for manager and webhook rollouts.
-7. Confirm webhook admission and reconcile one issuer and workload identity.
+1. Read the release notes for every version between yours and the target.
+2. Render the new version with your values and review the diff, especially CRD
+   changes and cluster-scoped objects:
 
-```bash
-helm upgrade azure-workload-identity-operator \
-  oci://ghcr.io/onurmicoogullari/charts/azure-workload-identity-operator \
-  --version '<new-version>' \
-  --namespace azure-workload-identity-operator-system \
-  --reuse-values
-```
+   ```bash
+   helm template azure-workload-identity-operator \
+     oci://ghcr.io/onurmicoogullari/charts/azure-workload-identity-operator \
+     --version '<new-version>' \
+     --namespace azure-workload-identity-operator-system \
+     --values values-prod-weu-01.yaml > new.yaml
+   ```
 
-Prefer an explicit environment values file over `--reuse-values` in controlled deployment pipelines; the example emphasizes that the installation identity must remain the same.
+3. Upgrade with the same values file. The Azure subscription, resource group,
+   and location must be identical to the first install.
 
-CRDs live in chart templates rather than Helm's one-time `crds/` directory, so schema changes are applied during upgrade. They carry `helm.sh/resource-policy: keep`.
+   ```bash
+   helm upgrade azure-workload-identity-operator \
+     oci://ghcr.io/onurmicoogullari/charts/azure-workload-identity-operator \
+     --version '<new-version>' \
+     --namespace azure-workload-identity-operator-system \
+     --values values-prod-weu-01.yaml \
+     --wait
+   ```
 
-### Change a webhook certificate provider
+   Prefer `--values` with your committed file over `--reuse-values`, so the
+   release always matches what is in Git.
 
-Treat a provider change as an availability-sensitive migration because both
-admission configurations fail closed.
+4. Check both Deployments and the issuer:
 
-When the old and new providers use different CAs, matching admission requests
-can fail during the rollout. Pause affected custom-resource changes and
-opted-in Pod creation until both webhook Deployments and CA bundles are
-verified.
+   ```bash
+   kubectl rollout status deployment/azure-workload-identity-operator-controller-manager \
+     --namespace azure-workload-identity-operator-system
+   kubectl rollout status deployment/azure-wi-webhook-controller-manager \
+     --namespace microsoft-azure-workload-identity-webhook-system
+   kubectl get oidcissuer default
+   kubectl get workloadidentity --all-namespaces
+   ```
 
-1. Change the shared `global.webhookCertificates.provider` value; the chart
-   applies it to both webhooks.
-2. Before selecting `selfManaged` on an existing release, create the
-   operator TLS Secret in the release namespace and the bundled-webhook TLS Secret in
-   `microsoft-azure-workload-identity-webhook-system`. Confirm each certificate
-   covers its Service DNS name and each configured PEM CA verifies it.
-3. Before selecting `certManager`, install cert-manager and wait until it is
-   Ready. Before selecting `openShiftServiceCA`, confirm the OpenShift service
-   CA operator is available.
-4. Render the upgrade and verify each webhook has exactly one owner: a
-   cert-manager injection annotation, an embedded self-managed CA bundle,
-   or an OpenShift injection annotation.
-5. Upgrade during a maintenance window, wait for both Deployments, and prove
-   API-server admission through both webhook configurations.
+The CRDs are part of the chart templates, so `helm upgrade` updates them.
+Upgrades with two replicas and PodDisruptionBudgets keep both webhooks
+available throughout.
 
-Helm 4 uses server-side apply. When leaving a controller-injected CA mode, the
-old cert-manager or OpenShift injector can still own
-`webhooks[].clientConfig.caBundle` at the first upgrade. After verifying the
-rendered handoff, add `--force-conflicts` to that provider-switching upgrade so
-Helm deliberately takes ownership of the embedded CA or removes the old
-injected field. Do not make this a blanket flag for routine upgrades. Helm 3's
-client-side update path does not use server-side field ownership.
+## Why the Azure scope cannot change
 
-The default OpenShift Secret names differ from the cert-manager Secret names.
-This prevents the old and new controllers from racing over one Secret during a
-provider switch. Do not override them to the same name during a migration.
+On first install, the chart writes the subscription, resource group, and
+location into the ConfigMap `azure-workload-identity-operator-startup-config`.
+The ConfigMap is immutable and Helm keeps it on uninstall. Two checks then
+protect it:
 
-Rollback has the same prerequisites as a forward switch. In particular,
-install cert-manager and wait for it to become Ready before rolling back to a
-revision that selects `certManager`; retain externally supplied Secrets until
-a rollback window has closed.
+- `helm install` and `helm upgrade` fail with
+  `azure.subscriptionId is immutable after installation` (or the same for
+  resource group or location) if your values differ.
+- Every operator Pod compares its configuration with the ConfigMap and exits
+  before touching Azure if they differ. This also catches GitOps tools, where
+  Helm cannot look at the live cluster.
 
-### Rotate a self-managed webhook CA
-
-Both admission configurations use `failurePolicy: Fail`. Do not replace a
-serving certificate and its trusted CA in a single uncoordinated step: the API
-server can reject matching requests while one side still uses the old CA.
-
-Use this three-phase rollover independently for the operator webhook, the
-bundled Azure Workload Identity webhook, or both:
-
-1. **Trust both CAs.** Concatenate the old and new PEM CA certificates, then
-   upgrade the release with the combined bundle in the corresponding
-   `global.webhookCertificates.selfManaged.<webhook>.caBundle` value. Verify
-   that the admission configuration contains the new bundle before continuing.
-2. **Rotate the serving Secret.** Replace `tls.crt` and `tls.key` in the
-   corresponding Secret with a certificate issued by the new CA. The webhook
-   reloads the mounted key pair without a Pod restart. Verify the Deployment is
-   Ready and exercise the affected admission path.
-3. **Remove the old CA.** Upgrade the release again with only the new CA in the
-   bundle, then recheck admission.
-
-Renewing a serving certificate under the same CA only requires step 2. If both
-webhooks share a CA, keep the old CA in both admission bundles until both
-serving Secrets use certificates issued by the new CA.
+If the operator could switch scope in place, existing `WorkloadIdentity`
+objects would point at Azure identities in the old resource group while the
+operator created new ones elsewhere. To really move to a different resource
+group or subscription, plan a migration to a new installation; do not delete
+the ConfigMap to get around the check.
 
 ## Roll back
-
-Use a chart version that supports every persisted CRD field currently in use. A Helm rollback can restore controller and webhook resources but does not downgrade stored objects automatically.
 
 ```bash
 helm history azure-workload-identity-operator \
@@ -108,89 +84,125 @@ helm rollback azure-workload-identity-operator '<revision>' \
   --wait
 ```
 
-The scope anchor intentionally prevents a rollback from changing Azure scope.
+Roll back only to a version whose CRDs understand every field you now use.
+Helm restores the operator and webhook, but it does not convert objects already
+stored in the cluster. If you changed the webhook certificate provider, see
+[Webhook certificates](./webhook-certificates.md#switch-providers-on-an-existing-installation)
+first.
 
-## Routine uninstall and reinstall
+## Uninstall and reinstall
 
-An ordinary uninstall retains:
+`helm uninstall` removes the operator, the webhooks, and the certificate
+resources. It keeps:
 
-- all three CRDs and therefore all custom resources;
-- the immutable startup scope ConfigMap;
-- the fixed `microsoft-azure-workload-identity-webhook-system` namespace; and
-- every externally owned credential Secret and retained Azure resource.
-
-It removes the manager, webhook configurations, certificate resources, and bundled webhook workloads.
+- the three CRDs, and therefore all `OIDCIssuer`, `WorkloadIdentity`, and
+  `WorkloadIdentityRecovery` objects;
+- the startup ConfigMap with the Azure scope;
+- the `microsoft-azure-workload-identity-webhook-system` namespace;
+- your credentials Secret; and
+- every Azure resource.
 
 ```bash
 helm uninstall azure-workload-identity-operator \
   --namespace azure-workload-identity-operator-system
 ```
 
-A same-name, same-namespace reinstall with the exact same Azure scope is the supported recovery path. Do not delete custom resources merely to reinstall the chart.
+While the chart is uninstalled, applications that already run keep working:
+their tokens are verified against the published documents, which stay in
+Azure. New Pods do not get tokens injected, and nothing repairs drift.
 
-## Release name or namespace migration
+To reinstall, run the normal install with the same release name, namespace,
+and Azure scope. Do not delete custom resources just to reinstall.
 
-Stable cluster-scoped resources enforce one Helm release per cluster. A release identity change requires an explicit ownership migration after the old release is absent.
+## Move the release to another namespace or name
 
-For a namespace move:
+The chart supports one release per cluster. Its cluster-scoped objects carry
+Helm ownership annotations for the current release. To move to a new namespace:
 
-1. create the new namespace;
-2. copy the retained startup ConfigMap with identical `data`;
-3. transfer Helm ownership annotations and labels on the CRDs, fixed webhook namespace, and copied ConfigMap; and
-4. immediately install the new release with the same scope.
+1. Uninstall the old release.
+2. Create the new namespace.
+3. Copy the startup ConfigMap to the new namespace with identical `data`.
+4. Point the retained objects at the new release:
 
-After the old release is absent and the retained startup ConfigMap exists in
-the target namespace, transfer ownership to the new release identity:
+   ```bash
+   new_release=azure-workload-identity-operator
+   new_namespace=<new-namespace>
 
-```bash
-new_release=azure-workload-identity-operator
-new_namespace=azure-workload-identity-operator-system
+   kubectl annotate --overwrite \
+     crd/oidcissuers.workloadidentity.azure.micosolutions.se \
+     crd/workloadidentities.workloadidentity.azure.micosolutions.se \
+     crd/workloadidentityrecoveries.workloadidentity.azure.micosolutions.se \
+     namespace/microsoft-azure-workload-identity-webhook-system \
+     meta.helm.sh/release-name="$new_release" \
+     meta.helm.sh/release-namespace="$new_namespace"
 
-kubectl annotate --overwrite \
-  crd/oidcissuers.workloadidentity.azure.micosolutions.se \
-  crd/workloadidentities.workloadidentity.azure.micosolutions.se \
-  crd/workloadidentityrecoveries.workloadidentity.azure.micosolutions.se \
-  namespace/microsoft-azure-workload-identity-webhook-system \
-  meta.helm.sh/release-name="$new_release" \
-  meta.helm.sh/release-namespace="$new_namespace"
+   kubectl label --overwrite \
+     crd/oidcissuers.workloadidentity.azure.micosolutions.se \
+     crd/workloadidentities.workloadidentity.azure.micosolutions.se \
+     crd/workloadidentityrecoveries.workloadidentity.azure.micosolutions.se \
+     namespace/microsoft-azure-workload-identity-webhook-system \
+     app.kubernetes.io/managed-by=Helm
 
-kubectl label --overwrite \
-  crd/oidcissuers.workloadidentity.azure.micosolutions.se \
-  crd/workloadidentities.workloadidentity.azure.micosolutions.se \
-  crd/workloadidentityrecoveries.workloadidentity.azure.micosolutions.se \
-  namespace/microsoft-azure-workload-identity-webhook-system \
-  app.kubernetes.io/managed-by=Helm
+   kubectl annotate --overwrite --namespace "$new_namespace" \
+     configmap/azure-workload-identity-operator-startup-config \
+     meta.helm.sh/release-name="$new_release" \
+     meta.helm.sh/release-namespace="$new_namespace"
 
-kubectl annotate --overwrite \
-  --namespace "$new_namespace" \
-  configmap/azure-workload-identity-operator-startup-config \
-  meta.helm.sh/release-name="$new_release" \
-  meta.helm.sh/release-namespace="$new_namespace"
+   kubectl label --overwrite --namespace "$new_namespace" \
+     configmap/azure-workload-identity-operator-startup-config \
+     app.kubernetes.io/managed-by=Helm
+   ```
 
-kubectl label --overwrite \
-  --namespace "$new_namespace" \
-  configmap/azure-workload-identity-operator-startup-config \
-  app.kubernetes.io/managed-by=Helm
-```
+5. Move the credentials Secret, then install the new release right away with
+   the same Azure scope.
+6. Check that the issuer and all identities are `Ready`.
 
-Install the new release immediately with the same Azure scope, then verify all
-retained resources before making any separate migration.
+If you moved to a new namespace and use workload identity for the operator
+itself, also update the subject of its federated credential. Never combine a
+namespace move with an Azure scope change.
 
-Do not combine a Helm ownership move with an Azure scope migration.
+## Remove the operator permanently
 
-## Permanent decommission
-
-:::danger Destructive operation
-Deleting a CRD deletes every Kubernetes custom resource stored under it and bypasses its controller finalizers. Never begin with CRD deletion.
+:::danger Never start with the CRDs
+Deleting a CRD deletes every object of that type without going through the
+validating webhook, so the issuer's in-use checks are skipped. The operator's
+finalizers still run with each object's `deletionPolicy`, which may delete
+Azure resources in an order you did not plan. If the operator is not running,
+the CRD deletion hangs until it is.
 :::
 
-1. If OpenShift issuer management is enabled, complete the [issuer handoff](./oidc-issuer.md#hand-off-the-openshift-issuer).
-2. Delete `WorkloadIdentityRecovery` audit objects that are complete and no longer required.
-3. Delete every `WorkloadIdentity` and wait for finalizers and requested Azure cleanup.
-4. Delete `OIDCIssuer/default` and wait for its deletion guards and cleanup.
-5. Verify no custom resources remain.
-6. Uninstall the Helm release.
-7. Explicitly delete the retained startup ConfigMap and three CRDs.
-8. After proving no release owns it, delete the fixed bundled-webhook namespace.
+1. Decide each object's `deletionPolicy` before you start: `Delete` to remove
+   the Azure resources the operator created, `Retain` to keep them.
+2. Delete completed `WorkloadIdentityRecovery` objects you no longer need.
+3. Delete every `WorkloadIdentity` and wait until they are gone.
+4. If the operator itself signs in with workload identity, switch it back to
+   its Service Principal first (see the end of
+   [Manage the operator's Azure credentials](./operator-credentials.md#run-the-operator-without-a-secret)).
+   After the next step its tokens no longer match its own federated
+   credential, and it could not finish the Azure cleanup.
+5. On OpenShift, [hand the issuer back](./oidc-issuer.md#hand-the-issuer-back-to-openshift),
+   including the operator restart. On other distributions, point the API
+   server back at its previous issuer and restart the operator.
+6. Delete `OIDCIssuer/default` and wait until it is gone.
+7. Check nothing is left:
 
-Choose each custom resource's `deletionPolicy` before starting. Changing it after deletion begins may not be admitted or observed as intended.
+   ```bash
+   kubectl get oidcissuer,workloadidentity,workloadidentityrecovery --all-namespaces
+   ```
+
+8. Uninstall the Helm release.
+9. Delete the retained objects:
+
+   ```bash
+   kubectl delete configmap azure-workload-identity-operator-startup-config \
+     --namespace azure-workload-identity-operator-system
+   kubectl delete crd \
+     oidcissuers.workloadidentity.azure.micosolutions.se \
+     workloadidentities.workloadidentity.azure.micosolutions.se \
+     workloadidentityrecoveries.workloadidentity.azure.micosolutions.se
+   kubectl delete namespace microsoft-azure-workload-identity-webhook-system
+   ```
+
+10. Clean up Azure: retained identities and the Storage account if you kept
+   them, the resource group if it is now empty, and the operator's Service
+   Principal and role assignments.

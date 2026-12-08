@@ -3,32 +3,15 @@ title: Workload identity reconciliation
 description: Follow deterministic naming, ownership checks, federated trust convergence, and ServiceAccount management.
 ---
 
+import useBaseUrl from '@docusaurus/useBaseUrl';
+
 # Workload identity reconciliation
 
 The workload identity controller treats the Azure identity, federated credential, and ServiceAccount as one logical relationship while preserving separate ownership evidence for each system.
 
 ## Reconciliation sequence
 
-```mermaid
-flowchart TD
-    Read[Read WorkloadIdentity] --> Delete{Deleting?}
-    Delete -->|yes| Policy{Deletion policy}
-    Policy -->|Retain| Finalize[Remove finalizer]
-    Policy -->|Delete| VerifyDelete[Verify Azure + ServiceAccount ownership]
-    VerifyDelete --> Cleanup[Delete owned resources]
-    Cleanup --> Finalize
-
-    Delete -->|no| Issuer{OIDCIssuer Ready?}
-    Issuer -->|no| Wait[Ready=False and retry]
-    Issuer -->|yes| InspectSA[Inspect ServiceAccount state]
-    InspectSA --> EnsureUAMI[Get or create deterministic UAMI]
-    EnsureUAMI --> Ownership{Ownership valid?}
-    Ownership -->|earlier UID| Recovery[RecoveryRequired; no writes]
-    Ownership -->|conflict| Conflict[OwnershipConflict; no writes]
-    Ownership -->|yes| EnsureFIC[Ensure exact federated credential]
-    EnsureFIC --> EnsureSA[Create or patch ServiceAccount]
-    EnsureSA --> Status[Persist provenance and Ready=True]
-```
+<img src={useBaseUrl('/img/diagrams/architecture-workload-identity-reconcile.drawio.svg')} alt="WorkloadIdentity reconciliation flowchart covering deletion by policy, waiting for a Ready OIDCIssuer, ownership checks that stop with RecoveryRequired or OwnershipConflict, and the normal path that ensures the federated credential and ServiceAccount and sets Ready=True." />
 
 ## Deterministic names and keys
 

@@ -2,9 +2,9 @@
   "config": {
     // Docusaurus front matter supplies the page title independently of its H1.
     "MD025": false,
-    // The MDX landing page renders this project-local React component.
+    // MDX pages render the landing component, Docusaurus tabs, and diagram images.
     "MD033": {
-      "allowed_elements": ["Homepage"]
+      "allowed_elements": ["Homepage", "Tabs", "TabItem", "img"]
     },
     // Long links, tables, and generated-looking reference values are clearer unwrapped.
     "MD013": false

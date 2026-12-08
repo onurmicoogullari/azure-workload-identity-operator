@@ -1,72 +1,92 @@
 ---
 title: Resource model
-description: Learn how OIDCIssuer, WorkloadIdentity, WorkloadIdentityRecovery, ServiceAccounts, and Azure resources relate.
+description: See how the three custom resources map to Kubernetes and Azure objects, and who should be allowed to create each one.
 ---
+
+import useBaseUrl from '@docusaurus/useBaseUrl';
 
 # Resource model
 
-The API separates cluster trust, application identity, and exceptional ownership transfer into three resources with different authorization boundaries.
+The operator has three custom resources. Each one has a different job and a
+different audience, which is why they are separate APIs with separate RBAC.
 
-```mermaid
-flowchart TB
-    O[OIDCIssuer/default<br/>cluster scoped] --> S[Azure Storage account]
-    O --> D[OIDC discovery + JWKS]
-    O --> A[OpenShift Authentication/cluster]
+| Resource | Scope | How many | Created by | Purpose |
+| --- | --- | --- | --- | --- |
+| `OIDCIssuer` | Cluster | Exactly one, named `default` | Cluster admins | Publish the cluster's token issuer |
+| `WorkloadIdentity` | Namespace | One per application identity | Application teams | Give one ServiceAccount one Azure identity |
+| `WorkloadIdentityRecovery` | Cluster | Rarely any | Cluster admins | Reconnect a re-created `WorkloadIdentity` to a retained Azure identity |
 
-    W[WorkloadIdentity<br/>namespaced] --> U[User-assigned managed identity]
-    W --> F[Federated identity credential]
-    W --> SA[ServiceAccount]
-    D --> F
+All three are in the API group `workloadidentity.azure.micosolutions.se`,
+version `v1alpha1`.
 
-    R[WorkloadIdentityRecovery<br/>cluster scoped] -. explicit transfer .-> U
-    R -. validates .-> W
-    R -. repairs .-> SA
-```
+<img src={useBaseUrl('/img/diagrams/resource-model.drawio.svg')} alt="The OIDCIssuer publishes the Storage account and, on OpenShift, sets the issuer on Authentication/cluster. Each WorkloadIdentity creates a ServiceAccount and a managed identity with a federated credential that uses the issuer URL. WorkloadIdentityRecovery transfers ownership of a managed identity." />
 
-## `OIDCIssuer`
+## OIDCIssuer
 
-`OIDCIssuer` is cluster scoped and only the name `default` is supported. It:
+The cluster-wide token issuer. There is one per cluster because the cluster
+signs all ServiceAccount tokens with one issuer.
 
-- ensures the shared resource group exists;
-- creates or converges an Azure StorageV2 account;
-- creates a public blob container;
-- reads active and optional retiring signing keys from Kubernetes Secrets;
-- generates OIDC discovery and JWKS documents;
-- uploads those documents with Microsoft Entra ID authentication; and
-- optionally sets `Authentication/cluster.spec.serviceAccountIssuer` on OpenShift.
+It creates or maintains:
 
-There is one issuer because all `WorkloadIdentity` resources consume the same cluster token issuer.
+- the resource group, if it does not exist;
+- a Storage account and a public blob container;
+- the OIDC discovery document and the JWKS, built from the signing keys in the
+  Secrets you reference; and
+- on OpenShift, if enabled, the cluster's service-account issuer setting.
 
-## `WorkloadIdentity`
+Its `status.issuerURL` is used by every `WorkloadIdentity`. If the issuer is
+not ready, no `WorkloadIdentity` becomes ready either.
 
-`WorkloadIdentity` is namespaced. Its namespace participates in the Kubernetes subject, while the Azure identity name is configured explicitly:
+Only cluster admins should be able to edit it: the operator reads whichever
+Secret it references, in any namespace.
 
-- Azure identity: `<spec.azure.userAssignedIdentityName>`
-- Token subject: `system:serviceaccount:<namespace>:<spec.serviceAccount.name>`
-- Azure audience: `api://AzureADTokenExchange`
+See [Manage the OIDC issuer](../guides/oidc-issuer.md) and the
+[`OIDCIssuer` reference](../reference/oidcissuer.md).
 
-The resource reconciles a logical ServiceAccount relationship. It records whether the ServiceAccount was initially `Created` or `Adopted`; that provenance remains stable if the ServiceAccount is later deleted and recreated under the same namespace and name.
+## WorkloadIdentity
 
-## `WorkloadIdentityRecovery`
+One application identity. It ties three things together:
 
-`WorkloadIdentityRecovery` is cluster scoped because it can transfer ownership of an Azure identity between two Kubernetes object instances. It references:
+| Thing | Value |
+| --- | --- |
+| Azure managed identity name | `spec.azure.userAssignedIdentityName`, used exactly as written |
+| Kubernetes ServiceAccount | `spec.serviceAccount.name`, in the object's namespace |
+| Trusted token subject | `system:serviceaccount:<namespace>:<serviceaccount>` |
+| Trusted audience | `api://AzureADTokenExchange` |
+| Trusted issuer | `OIDCIssuer/default` `status.issuerURL` |
 
-- the namespace, name, and UID of the current `WorkloadIdentity`; and
-- the previous UID recorded on the retained managed identity.
+The namespace is part of the trusted subject, so a team can only obtain tokens
+for an identity through a ServiceAccount in the namespace where the
+`WorkloadIdentity` lives.
 
-This API is intentionally separate from ordinary namespaced identity management. A user who can create `WorkloadIdentity` resources does not automatically receive recovery power.
+See [Manage workload identities](../guides/workload-identity.md) and the
+[`WorkloadIdentity` reference](../reference/workloadidentity.md).
 
-## Azure installation scope
+## WorkloadIdentityRecovery
 
-Every resource uses one operator startup scope:
+A one-off request to move ownership of a retained Azure identity from a
+deleted `WorkloadIdentity` to a new one with the same namespace and name. It
+names the new object's UID and the old UID recorded on the Azure identity.
+
+It is cluster-scoped on purpose: being allowed to create `WorkloadIdentity`
+objects in a namespace does not let anyone take over retained identities.
+
+See [Recover a retained identity](../guides/recovery.md).
+
+## The Azure side
+
+Everything the operator creates lives in one resource group, fixed at install
+time:
 
 ```text
-Azure subscription
-└── shared resource group
-    ├── OIDC Storage account
-    │   └── public blob container
-    └── user-assigned managed identities
-        └── federated identity credentials
+Subscription
+└── Resource group (shared; may be created by the operator, never deleted by it)
+    ├── Storage account          ← OIDCIssuer
+    │   └── Blob container       ← OIDCIssuer
+    └── Managed identities       ← one per WorkloadIdentity
+        └── Federated credential ← one per WorkloadIdentity
 ```
 
-The resource group can pre-exist or be created by the operator. It is shared infrastructure and is never deleted by the operator.
+Role assignments for application identities live wherever the target resource
+is, such as a Key Vault in a team's own resource group. The operator does not
+create them.

@@ -1,172 +1,104 @@
 ---
 title: Permissions
-description: Scope the operator's Azure and Kubernetes permissions and understand the privileged API boundaries.
+description: Every Azure and Kubernetes permission the operator and webhook use, which roles are sensitive, and how to scope them.
 ---
 
 # Permissions
 
-Separate the operator's platform permissions from each application's Azure authorization. The operator manages identity infrastructure; it does not grant application roles.
+This page lists what the operator can do in Azure and in the cluster, so you
+can review it for security approval or build custom roles. For the quick setup,
+see [Prepare Azure](../getting-started/prepare-azure.md).
 
-## Azure management-plane permissions
+## Azure: operator identity
 
-The startup flags and Helm values define one subscription, resource group, and location shared by issuer storage and workload managed identities.
+### Recommended: built-in roles on a dedicated resource group
 
-### Choose a bootstrap model
-
-The operator does not create Azure role assignments. An administrator must
-grant all management-plane and data-plane access before reconciliation needs
-it. `User Access Administrator` would not enable self-bootstrap because the
-operator does not call Azure RBAC APIs.
-
-#### Pre-created resource group (recommended)
-
-Before installation, create a dedicated resource group. Do not pre-create its
-Storage account or managed identities; the operator creates and manages those
-resources.
-
-Assign the operator Service Principal:
-
-| Role | Scope | Why the operator needs it |
+| Role | Scope | Used for |
 | --- | --- | --- |
-| [`Contributor`](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/privileged#contributor) | Dedicated resource group | Creates, reads, updates, and conditionally deletes Storage accounts and user-assigned managed identities. It also manages blob containers, federated identity credentials, and ownership tags. |
-| [`Storage Blob Data Contributor`](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-blob-data-contributor) | Dedicated resource group | Gives the future operator-created Storage account inherited blob access for uploading the public OIDC discovery and JSON Web Key Set (JWKS) documents. |
+| [Contributor](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/privileged#contributor) | The operator's resource group | Storage account, blob container, managed identities, federated credentials, and their tags |
+| [Storage Blob Data Contributor](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-blob-data-contributor) | The operator's resource group | Uploading the OIDC discovery and JWKS documents |
 
-This is the recommended model because both roles are limited to one dedicated
-resource group while the operator retains full lifecycle management of every
-child resource. `Storage Blob Data Contributor` applies to every Storage
-account in the group, so do not place unrelated Storage accounts there.
+**Storage Blob Data Contributor** applies to every Storage account in the
+group. Keep unrelated Storage accounts out of it.
 
-#### Operator-created resource group
+The operator never needs **Owner**, **User Access Administrator**, **Role Based
+Access Control Administrator**, or any other role that can create role
+assignments. It never calls Azure RBAC APIs, so even with such a role it would
+not grant access to itself or to applications.
 
-If the resource group and Storage account do not exist, the Service Principal
-needs [`Contributor`](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/privileged#contributor)
-at subscription scope so the operator can create the group and its resources.
+### If the operator must create the resource group
 
-For an unattended first reconciliation, it also needs
-[`Storage Blob Data Contributor`](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-blob-data-contributor)
-at subscription scope so the future Storage account inherits blob write access.
-This grants the Service Principal blob data access to every Storage account in
-the subscription.
+It then needs **Contributor** at subscription scope to create the group. For a
+fully unattended first run it also needs **Storage Blob Data Contributor** at
+subscription scope, which covers every Storage account in the subscription.
+To avoid that, assign the blob role on the new Storage account after the
+operator creates it; the issuer reports `Ready=False` until then and recovers by
+itself.
 
-To avoid subscription-wide blob data access, use a staged bootstrap: grant the
-management role, create `OIDCIssuer`, wait for the operator to create the
-Storage account, then have an administrator assign `Storage Blob Data
-Contributor` on that account. The issuer remains not Ready until the role
-assignment becomes effective and then resumes reconciliation automatically.
+### Operations the operator performs
 
-The operator still never needs `Owner`, `User Access Administrator`, or another
-role that can create role assignments.
+Use this table to build a custom role instead of **Contributor**. Update the
+role when you upgrade to a version that adds Azure behavior.
 
-#### Custom roles
-
-An equivalent custom role may replace `Contributor`, but it must cover all
-operations in the table below and must be updated when the operator gains new
-Azure behavior.
-
-The person or automation performing the one-time bootstrap needs separate
-permission to create the Service Principal and assign both roles. Those
-bootstrap permissions must not be granted to the operator Service Principal.
-
-### Implemented management operations
-
-Grant only the operations implemented by the controllers:
-
-| Azure resource | Creation, adoption, and drift repair | Destructive cleanup |
+| Azure resource | Create, adopt, repair | Delete |
 | --- | --- | --- |
-| Configured resource group | Get; create or update only when the group is absent | Never deleted or tagged |
-| Storage account | Get, create, and update | Delete only for an operator-created account when its `OIDCIssuer` uses `deletionPolicy: Delete` |
-| Blob container | Get, create, and update | Never deleted directly |
-| User-assigned managed identity | Get, create, and update | Delete only for an operator-created identity when its `WorkloadIdentity` uses `deletionPolicy: Delete` |
-| Federated identity credential | Get and create or update; list during controlled recovery | Never deleted directly |
+| Resource group | Read; create only if it does not exist | Never. Never tagged. |
+| Storage account | Read, create, update | Only if the operator created it and its `OIDCIssuer` has `deletionPolicy: Delete` |
+| Blob container | Read, create, update | Never on its own; removed with its Storage account |
+| Blob data | Write the two documents | Never |
+| User-assigned managed identity | Read, create, update (including tags) | Only if the operator created it and its `WorkloadIdentity` has `deletionPolicy: Delete` |
+| Federated identity credential | Read, create, update; list during recovery | Never on its own; removed with its identity |
 
-The operator deletes an operator-created parent Storage account or managed
-identity rather than deleting its container or federated credential child
-individually. A custom role therefore does not need blob-container delete or
-federated-credential delete actions for the current implementation.
+## Azure: application identities
 
-If the resource group already exists, scope child-resource permissions to that
-group. If the operator must create it, resource-group create and read actions
-must be granted at subscription scope. This management-plane access does not
-authorize blob uploads. Unless `Storage Blob Data Contributor` is already
-inherited from subscription scope, the operator creates the resource group and
-Storage account but `OIDCIssuer` remains `Ready=False` when publication reaches
-the blob data plane. An administrator must then assign the role to the Service
-Principal on the new Storage account or blob container. Reconciliation resumes
-automatically after the assignment becomes effective; the manager itself does
-not stop.
+Application managed identities get no permissions from the operator. Grant
+each one the roles its application needs, at the narrowest scope, to
+`WorkloadIdentity.status.principalID`. Keep these separate from the operator's
+roles.
 
-The operator never tags, transfers, or deletes the shared resource group.
+## Kubernetes: operator
 
-## Azure Storage data plane
+The operator's ClusterRole lets it:
 
-The operator uploads:
+| Resource | Verbs | Why |
+| --- | --- | --- |
+| `OIDCIssuer`, `WorkloadIdentity`, and their `status` and `finalizers` | Full | Reconcile them |
+| `WorkloadIdentityRecovery`, its `status` and `finalizers` | get, list, watch, update, patch | Run recoveries; it never creates or deletes them |
+| ServiceAccounts, cluster-wide | get, list, watch, create, update, patch, delete | Create, adopt, repair, and (with `Delete`) remove application ServiceAccounts |
+| Secrets, cluster-wide | **get only** | Read the signing-key Secrets named in `OIDCIssuer` |
+| `serviceaccounts/token` for its own ServiceAccount only | create | Mint a token to check which issuer the cluster uses before allowing issuer deletion |
+| `authentications.config.openshift.io` | get, list, watch, update, patch | Manage the OpenShift issuer setting on `Authentication/cluster` |
+| `clusteroperators.config.openshift.io` | get | Wait for the API server rollout |
+| Events | create, patch | Report warnings on objects |
+| Leases, ConfigMaps, Events in its namespace | Namespaced Role | Leader election |
+| TokenReviews, SubjectAccessReviews | create | Authenticate and authorize metrics scrapers |
 
-```text
-.well-known/openid-configuration
-openid/v1/jwks
-```
+### The Secret read permission
 
-Grant `Storage Blob Data Contributor` at the narrowest usable scope. Managed
-Storage accounts disable shared-key access; uploads use Microsoft Entra ID.
+The operator can `get` any Secret by name, but cannot `list` or `watch`
+Secrets. It reads only the Secrets an `OIDCIssuer` names. That makes
+`OIDCIssuer` a privileged API: anyone who can create or edit it can direct the
+operator to read any Secret in any namespace. Only cluster admins should have
+write access to it.
 
-The OpenShift end-to-end acceptance flow assigns this role at account scope
-after the operator creates the account. The administrator performing the role
-assignment needs Azure authorization to create role assignments; the
-in-cluster operator identity does not.
+## Kubernetes: optional user roles
 
-## Credential bootstrap
+With `rbac.helpers.enabled: true`, the chart renders admin, editor, and viewer
+ClusterRoles for each custom resource, named
+`azure-workload-identity-operator-<resource>-<level>-role`. It binds none of
+them.
 
-The chart can reference a Secret in the release namespace containing the
-operator's client ID, tenant ID, and client secret. Configure its name and the
-three non-empty data key selectors under `azure.credentials.secretRef`; the
-chart maps those values to `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and
-`AZURE_CLIENT_SECRET`. The Secret is external to the Helm release.
+| Resource | Who should get write access |
+| --- | --- |
+| `workloadidentity` | Application teams, through a RoleBinding in their namespace |
+| `oidcissuer` | Cluster admins only |
+| `workloadidentityrecovery` | Cluster admins allowed to move Azure identities between objects |
 
-For production, use an external secrets mechanism and grant read access only to the manager Pod through the normal Secret reference. Do not place credential values in chart values.
+See [Offer workload identity to application teams](../guides/onboard-teams.md).
 
-The disposable CRC end-to-end test uses a broader test-orchestrator identity that can create an ephemeral Entra application, assign temporary roles, and delete them. Those test permissions are not production operator requirements.
+## Kubernetes: bundled mutating webhook
 
-## Kubernetes controller permissions
-
-The manager can:
-
-- reconcile the three custom resources, status subresources, and finalizers;
-- read all `WorkloadIdentity` objects to enforce uniqueness and issuer deletion guards;
-- create, read, watch, patch, and delete ServiceAccounts;
-- create a token for only the manager ServiceAccount in the release namespace
-  so issuer deletion can inspect a freshly minted token's issuer;
-- emit Kubernetes Events;
-- read and patch OpenShift `Authentication/cluster` and read relevant ClusterOperators;
-- read named signing-key Secrets; and
-- create and manage Leases for leader election, with namespaced ConfigMap and
-  core Event permissions retained by the chart's leader-election Role.
-
-When secured metrics are enabled, the manager can also create Kubernetes
-`TokenReview` and `SubjectAccessReview` requests to authenticate and authorize
-metrics clients. The separate metrics-reader ClusterRole grants `/metrics`
-access but is not bound to a reader by the chart.
-
-## Signing-key Secret boundary
-
-The manager ClusterRole grants cluster-wide Secret `get`, but not `list` or `watch`. A cluster-scoped `OIDCIssuer` may reference arbitrary names and namespaces, and the controller performs direct named reads during reconciliation.
-
-Anyone who can create or update `OIDCIssuer` can therefore direct this cluster-trusted controller to retrieve a Secret. Treat issuer administration as a cluster-administrator capability. The optional user-facing RBAC helper roles are disabled by default.
-
-## Recovery boundary
-
-`WorkloadIdentityRecovery` is cluster scoped so recovery authority can be separated from ordinary namespaced identity creation. The chart provides viewer, editor, and admin ClusterRoles but binds none of them to users.
-
-Grant a write-capable recovery role only to administrators authorized to transfer ownership of retained Azure identities.
-
-## Bundled webhook permissions
-
-The bundled mutating webhook has cluster-wide `get`, `list`, and `watch` on
-ServiceAccounts. It has no Secret permissions and cannot update
-`MutatingWebhookConfiguration` objects. Certificate and CA ownership belongs
-to the selected cert-manager, self-managed-certificate, or OpenShift service
-CA path;
-the webhook process does not rotate certificates itself.
-
-## Application permissions
-
-Grant workload-specific Azure roles to `WorkloadIdentity.status.principalID`. Keep those roles independent from the operator's infrastructure role and scope them to the narrowest target resource.
+The Azure Workload Identity webhook can `get`, `list`, and `watch`
+ServiceAccounts cluster-wide, to read their client ID annotations. It has no
+access to Secrets and cannot change its own webhook configuration. Its
+certificate is managed by the provider you chose.

@@ -1,27 +1,42 @@
 ---
 title: Install with GitOps
-description: Consume the immutable OCI chart through Argo CD, Kustomize Helm inflation, or reviewed rendered YAML.
+description: Deploy the OCI chart with Argo CD, Kustomize, or committed rendered YAML, and manage the custom resources from Git safely.
 ---
 
 # Install with GitOps
 
-The published OCI Helm chart is the supported installation package. GitOps tools may consume it directly, inflate it through Kustomize, or apply reviewed YAML rendered from an exact release.
+The OCI Helm chart is the only installation package. GitOps tools can use it
+directly, inflate it through Kustomize, or apply YAML rendered from it. The
+values are the same as in [Install the operator](../getting-started/installation.md);
+read that page first.
 
-These examples define manifest sources; they do not prescribe app-of-apps, ApplicationSet, or another composition model.
+## Rules for any GitOps setup
 
-## Shared requirements
+- **Pin an exact chart version.** Upgrade by changing it in Git.
+- **Keep credentials out of Git.** Deliver the operator's credentials Secret
+  with your secrets controller, as a separate resource the chart only
+  references. Never render or commit it.
+- **Do not prune or replace the operator's retained objects.** The CRDs and the
+  `azure-workload-identity-operator-startup-config` ConfigMap must survive.
+  Pruning a CRD deletes every custom resource of that type. The chart marks
+  these objects with `helm.sh/resource-policy: keep`. Argo CD treats that like
+  `argocd.argoproj.io/sync-options: Delete=false`, so deleting the Application
+  keeps them, but it does **not** stop them from being pruned during a sync.
+  Keep automatic pruning off for this Application.
+- **Do not use force-replace sync options** for this application.
+- **Do not add name prefixes or suffixes.** The chart uses fixed cluster-wide
+  names and supports one release per cluster.
 
-- Pin an exact chart version.
-- Keep Azure credentials out of Git and Helm values.
-- Arrange an external Secret containing the client ID, tenant ID, and client secret, then configure its name and all three data keys explicitly.
-- Let the deployment tool create the operator namespace.
-- Review every cluster-scoped object when upgrading the chart.
-- Keep automatic pruning disabled until retained-resource behavior is understood.
-- Do not use force or replace semantics for this installation.
+The chart already annotates the startup ConfigMap with
+`argocd.argoproj.io/sync-options: Prune=false,Delete=false` and sync wave `-1`.
+The operator itself refuses to start if that ConfigMap is missing or differs,
+so a mistake fails safely, but it still causes an outage.
 
-## Argo CD OCI source
+## Argo CD with the OCI chart
 
-An OCI source omits the `oci://` prefix:
+This uses Argo CD's Helm repository style, where `repoURL` has no `oci://`
+prefix and the chart name goes in `chart`. Argo CD 3.1 and later also offer a
+native OCI source (`repoURL: oci://...` with `path: .`); either works.
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -30,18 +45,18 @@ metadata:
   name: azure-workload-identity-operator
   namespace: openshift-gitops
 spec:
-  project: default
+  project: platform
   source:
     repoURL: ghcr.io/onurmicoogullari/charts
     chart: azure-workload-identity-operator
-    targetRevision: 0.1.0
+    targetRevision: <version>
     helm:
       valuesObject:
         azure:
           tenantId: '<tenant-id>'
           subscriptionId: '<subscription-id>'
-          resourceGroupName: '<resource-group>'
-          location: '<location>'
+          resourceGroupName: rg-workload-identity-prod-weu-01
+          location: westeurope
           credentials:
             secretRef:
               name: azure-workload-identity-operator-azure-credentials
@@ -49,6 +64,9 @@ spec:
                 clientId: AZURE_CLIENT_ID
                 tenantId: AZURE_TENANT_ID
                 clientSecret: AZURE_CLIENT_SECRET
+        global:
+          webhookCertificates:
+            provider: openShiftServiceCA
   destination:
     server: https://kubernetes.default.svc
     namespace: azure-workload-identity-operator-system
@@ -58,50 +76,76 @@ spec:
       - FailOnSharedResource=true
 ```
 
-For private mirrors, configure a narrow read-only repository credential. Released charts already pin the validated manager image digest; leave `manager.image.digest` unset.
+The credentials Secret must exist in the destination namespace for the
+operator Pods to start. Deliver it through a separate Application, or a sync
+wave earlier than `0`, with your secrets controller.
 
-## Kustomize Helm inflation
+If you mirror the chart to a private registry, give Argo CD read-only access
+to it. Leave `manager.image.digest` unset; released charts already pin the
+tested image.
 
-Use this path when an Application must point to a Git directory. Argo CD must invoke Kustomize with `--enable-helm`.
+## Kustomize with Helm inflation
 
-```yaml
+Use this when an Argo CD Application must point at a Git directory. Argo CD
+must run Kustomize with `--enable-helm`, and Kustomize must be 5.2.1 or later
+for `oci://` chart repositories.
+
+```yaml title="kustomization.yaml"
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: azure-workload-identity-operator-system
 helmCharts:
   - name: azure-workload-identity-operator
     repo: oci://ghcr.io/onurmicoogullari/charts
-    version: 0.1.0
+    version: <version>
     releaseName: azure-workload-identity-operator
     namespace: azure-workload-identity-operator-system
     valuesFile: values.yaml
 ```
 
-Set both namespace fields. `helmCharts[].namespace` supplies `.Release.Namespace`; the Kustomization namespace transforms namespaced objects. Do not add `namePrefix` or `nameSuffix` to this cluster-singleton installation.
+Set the namespace only in `helmCharts[].namespace`, which becomes the chart's
+release namespace. Leave out a top-level `namespace:` field; it is not needed.
+Kustomize's top-level namespace normally rewrites the namespace of every
+object, and the bundled webhook must stay in
+`microsoft-azure-workload-identity-webhook-system` for its certificate and CA
+injection to match. Kustomize 5.8 happens to leave the chart's objects alone,
+but do not rely on that across versions or when you add other resources to the
+same Kustomization.
 
 ## Commit rendered YAML
 
-When policy requires every object in Git, render from a downloaded exact chart package:
+When policy requires every object in Git, render from an exact chart version:
 
 ```bash
-helm pull \
-  oci://ghcr.io/onurmicoogullari/charts/azure-workload-identity-operator \
-  --version 0.1.0
+helm pull oci://ghcr.io/onurmicoogullari/charts/azure-workload-identity-operator \
+  --version '<version>'
 
 helm template azure-workload-identity-operator \
-  ./azure-workload-identity-operator-0.1.0.tgz \
+  ./azure-workload-identity-operator-<version>.tgz \
   --namespace azure-workload-identity-operator-system \
   --include-crds \
   --values ./values.yaml \
   > ./azure-workload-identity-operator.yaml
 ```
 
-Regenerate and review the file for every chart or values change. Never render or commit the credential Secret.
+Re-render and review the diff on every chart or values change. Note that
+`helm template` cannot look up live cluster state, so the chart's own check
+that the Azure scope has not changed only runs inside the operator at startup.
 
-## Scope and synchronization safety
+## Managing the custom resources from Git
 
-The retained immutable startup ConfigMap has Argo CD `Prune=false,Delete=false` annotations and sync wave `-1`; the Deployment uses wave `0`. Those waves improve ordering within one Application but are not the safety boundary.
+`OIDCIssuer` and `WorkloadIdentity` objects work well in Git, with two cautions:
 
-Runtime safety comes from the mounted scope anchor: Pods cannot start when the anchor is absent or different. This still works when Helm `lookup` cannot inspect the live cluster during GitOps rendering.
+- **Do not let the GitOps tool delete and re-create `WorkloadIdentity`
+  objects.** A re-created object leads to `RecoveryRequired`. Annotate them
+  with `argocd.argoproj.io/sync-options: Prune=false,Delete=false`, or disable
+  pruning for the Application that holds them. See
+  [Offer workload identity to application teams](./onboard-teams.md#4-protect-identities-from-accidental-re-creation).
+- **Change the source in Git before procedures that edit live objects.** For
+  example, the [issuer handoff](./oidc-issuer.md#hand-the-issuer-back-to-openshift)
+  sets `updateServiceAccountIssuer: false`. If Git still says `true`, a sync
+  turns it back on.
 
-See [Upgrade and uninstall](./upgrades-and-uninstall.md) before enabling automated lifecycle operations.
+Ignore the `status` of the custom resources in diffs; the operator owns it.
+
+See [Upgrade, roll back, and uninstall](./upgrades-and-uninstall.md) before
+enabling automated upgrades.

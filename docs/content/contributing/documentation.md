@@ -40,7 +40,7 @@ description: Publish old and new public keys while valid tokens overlap.
 ---
 ```
 
-Use relative links between documents. Put task prerequisites first, then steps, verification, failure handling, and cleanup. Use Mermaid when sequence, ownership, or state is materially clearer as a diagram.
+Use relative links between documents. Put task prerequisites first, then steps, verification, failure handling, and cleanup. Add a diagram when sequence, ownership, or state is materially clearer as one. Draw it in [draw.io](https://www.drawio.com/), save it as an editable SVG (`.drawio.svg`, with the diagram embedded) in `docs/static/img/diagrams/`, and show it with `<img src={useBaseUrl('/img/diagrams/<name>.drawio.svg')} alt="..." />` after `import useBaseUrl from '@docusaurus/useBaseUrl';`. A plain Markdown image triggers a build warning, because Docusaurus cannot read the size of an SVG that embeds its diagram. Give every diagram descriptive alt text. To change a diagram, open the SVG in draw.io and save it again.
 
 Do not copy generated CRDs or full rendered Helm manifests into prose. Summarize their public contract and link to maintained samples or exact source when necessary.
 
