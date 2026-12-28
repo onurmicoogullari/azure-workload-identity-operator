@@ -23,9 +23,18 @@ import (
 	"testing"
 	"time"
 
+	configv1 "github.com/openshift/api/config/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+
 	"github.com/onurmicoogullari/azure-workload-identity-operator/internal/azure"
 	"github.com/onurmicoogullari/azure-workload-identity-operator/internal/controller"
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"github.com/onurmicoogullari/azure-workload-identity-operator/internal/openshift"
 )
 
 type fakeHealthCheckRegistrar struct {
@@ -182,4 +191,103 @@ func TestRegisterHealthChecks(t *testing.T) {
 			t.Fatalf("registerHealthChecks() error = %v, want %v", err, wantErr)
 		}
 	})
+}
+
+type fakeOpenShiftManager struct {
+	ctrl.Manager
+	cachedClient client.Client
+	apiReader    client.Reader
+	restMapper   meta.RESTMapper
+}
+
+func (f *fakeOpenShiftManager) GetClient() client.Client {
+	return f.cachedClient
+}
+
+func (f *fakeOpenShiftManager) GetAPIReader() client.Reader {
+	return f.apiReader
+}
+
+func (f *fakeOpenShiftManager) GetRESTMapper() meta.RESTMapper {
+	return f.restMapper
+}
+
+func TestOpenShiftServiceAccountIssuerClientsUseAPIReader(t *testing.T) {
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{configv1.GroupVersion})
+	mapper.Add(configv1.GroupVersion.WithKind("Authentication"), meta.RESTScopeRoot)
+
+	cachedClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	apiReader := fake.NewClientBuilder().WithScheme(scheme).Build()
+	mgr := &fakeOpenShiftManager{
+		cachedClient: cachedClient,
+		apiReader:    apiReader,
+		restMapper:   mapper,
+	}
+
+	issuerClient, issuerReader, err := openShiftServiceAccountIssuerClients(mgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issuerClient == nil || issuerReader == nil {
+		t.Fatalf("got (%v, %v), want non-nil clients", issuerClient, issuerReader)
+	}
+	concreteClient, ok := issuerClient.(*openshift.ServiceAccountIssuerClient)
+	if !ok {
+		t.Fatalf("issuerClient has type %T, want *openshift.ServiceAccountIssuerClient", issuerClient)
+	}
+	concreteReader, ok := issuerReader.(*openshift.ServiceAccountIssuerReader)
+	if !ok {
+		t.Fatalf("issuerReader has type %T, want *openshift.ServiceAccountIssuerReader", issuerReader)
+	}
+	if concreteClient.Client != cachedClient {
+		t.Fatal("ServiceAccountIssuerClient.Client is not mgr.GetClient()")
+	}
+	if concreteClient.APIReader != apiReader {
+		t.Fatal("ServiceAccountIssuerClient.APIReader is not mgr.GetAPIReader()")
+	}
+	if concreteReader.Reader != apiReader {
+		t.Fatal("ServiceAccountIssuerReader.Reader is not mgr.GetAPIReader()")
+	}
+}
+
+func TestOpenShiftServiceAccountIssuerClientsReturnUntypedNilWhenAPIUnavailable(t *testing.T) {
+	mgr := &fakeOpenShiftManager{
+		cachedClient: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		apiReader:    fake.NewClientBuilder().WithScheme(scheme).Build(),
+		restMapper:   meta.NewDefaultRESTMapper(nil),
+	}
+
+	issuerClient, issuerReader, err := openShiftServiceAccountIssuerClients(mgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issuerClient != nil {
+		t.Fatalf("issuerClient = %#v (%T), want untyped nil", issuerClient, issuerClient)
+	}
+	if issuerReader != nil {
+		t.Fatalf("issuerReader = %#v (%T), want untyped nil", issuerReader, issuerReader)
+	}
+}
+
+func TestManagerClientOptionsDisableCacheForGetOnlyResources(t *testing.T) {
+	opts := managerClientOptions()
+	if opts.Cache == nil {
+		t.Fatal("managerClientOptions().Cache is nil")
+	}
+
+	var disablesSecret, disablesClusterOperator bool
+	for _, obj := range opts.Cache.DisableFor {
+		switch obj.(type) {
+		case *corev1.Secret:
+			disablesSecret = true
+		case *configv1.ClusterOperator:
+			disablesClusterOperator = true
+		}
+	}
+	if !disablesSecret {
+		t.Fatal("managerClientOptions().Cache.DisableFor does not include *corev1.Secret")
+	}
+	if !disablesClusterOperator {
+		t.Fatal("managerClientOptions().Cache.DisableFor does not include *configv1.ClusterOperator")
+	}
 }

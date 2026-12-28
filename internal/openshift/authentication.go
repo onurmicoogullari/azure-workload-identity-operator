@@ -25,6 +25,7 @@ var serviceAccountIssuerDependentOperators = []string{
 // ServiceAccountIssuerClient manages Authentication.spec.serviceAccountIssuer.
 type ServiceAccountIssuerClient struct {
 	Client              client.Client
+	APIReader           client.Reader
 	RolloutPollInterval time.Duration
 	RolloutTimeout      time.Duration
 }
@@ -91,13 +92,13 @@ func authentication(ctx context.Context, reader client.Reader) (*configv1.Authen
 }
 
 func (c *ServiceAccountIssuerClient) WaitForKubeAPIServerRollout(ctx context.Context, changedAfter time.Time) error {
-	if c.Client == nil {
-		return fmt.Errorf("kubernetes client is required")
+	if c.APIReader == nil {
+		return fmt.Errorf("kubernetes API reader is required")
 	}
 
 	return wait.PollUntilContextTimeout(ctx, c.rolloutPollInterval(), c.rolloutTimeout(), true, func(ctx context.Context) (bool, error) {
 		operator := &configv1.ClusterOperator{}
-		if err := c.Client.Get(ctx, client.ObjectKey{Name: "kube-apiserver"}, operator); err != nil {
+		if err := c.APIReader.Get(ctx, client.ObjectKey{Name: "kube-apiserver"}, operator); err != nil {
 			return false, fmt.Errorf("get OpenShift ClusterOperator %q: %w", "kube-apiserver", err)
 		}
 		if !clusterOperatorHealthyAfter(operator, changedAfter) {
@@ -106,7 +107,7 @@ func (c *ServiceAccountIssuerClient) WaitForKubeAPIServerRollout(ctx context.Con
 
 		for _, name := range serviceAccountIssuerDependentOperators {
 			operator := &configv1.ClusterOperator{}
-			if err := c.Client.Get(ctx, client.ObjectKey{Name: name}, operator); err != nil {
+			if err := c.APIReader.Get(ctx, client.ObjectKey{Name: name}, operator); err != nil {
 				return false, fmt.Errorf("get OpenShift ClusterOperator %q: %w", name, err)
 			}
 			if !clusterOperatorHealthy(operator) {

@@ -33,6 +33,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/go-logr/logr"
 	configv1 "github.com/openshift/api/config/v1"
+	corev1 "k8s.io/api/core/v1"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -257,6 +258,7 @@ func main() {
 	telemetryRuntime.WrapRESTConfig(restConfig)
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
+		Client:                 managerClientOptions(),
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: config.healthProbeAddress,
@@ -515,9 +517,23 @@ func operatorVersion() string {
 	return "devel"
 }
 
+// managerClientOptions disables informer caching for resource types where the
+// manager ClusterRole intentionally grants only direct get access without list
+// or watch permissions.
+func managerClientOptions() client.Options {
+	return client.Options{
+		Cache: &client.CacheOptions{
+			DisableFor: []client.Object{
+				&corev1.Secret{},
+				&configv1.ClusterOperator{},
+			},
+		},
+	}
+}
+
 func openShiftServiceAccountIssuerClients(
 	mgr ctrl.Manager,
-) (*openshift.ServiceAccountIssuerClient, *openshift.ServiceAccountIssuerReader, error) {
+) (controller.OpenShiftServiceAccountIssuerManager, oidcissuer.OpenShiftServiceAccountIssuerReader, error) {
 	available, err := openshift.AuthenticationAPIAvailable(mgr.GetRESTMapper())
 	if err != nil {
 		return nil, nil, err
@@ -528,7 +544,10 @@ func openShiftServiceAccountIssuerClients(
 	}
 
 	setupLog.Info("OpenShift Authentication API found; enabling OpenShift service account issuer integration")
-	return &openshift.ServiceAccountIssuerClient{Client: mgr.GetClient()},
+	return &openshift.ServiceAccountIssuerClient{
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+		},
 		&openshift.ServiceAccountIssuerReader{Reader: mgr.GetAPIReader()},
 		nil
 }
