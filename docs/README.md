@@ -10,7 +10,7 @@ source under **Settings → Pages → Build and deployment**.
 
 ## Local development
 
-Node.js 20 or later is required. CI uses Node 24.
+Node.js 20.19 or later is required. CI uses Node 24.
 
 ```bash
 npm install
@@ -51,7 +51,17 @@ while their parents require older releases:
   `webpack-dev-server` depends on SockJS, and Docusaurus keeps its default `ws`
   transport, so SockJS is never loaded.
 - The cssnano 6 plugins used by Docusaurus require `postcss-selector-parser` 6;
-  use 7.1.6 or later to address quadratic selector parsing.
+  use 7.1.8 or later to address quadratic selector parsing.
+- `svgo`, `renderkid`, and `cheerio` require `domutils` 2 or 3, `css-what` 6,
+  and `css-select` 4 or 5; use `domutils` 4.1.0+, `css-what` 8.1.0+, and the
+  matching `css-select` 7.0.0+ release to address denial-of-service, stack
+  overflow, and selector delimiter handling advisories while keeping `svgo` and
+  `renderkid` working. `cheerio` is incompatible with `css-select` 7 and
+  `domutils` 4, but only `@docusaurus/plugin-content-blog` depends on it and
+  `blog: false` disables that plugin.
+- `cheerio` and `parse5-htmlparser2-tree-adapter` require `parse5` 7; use 8.1.1
+  or later to address low-surrogate denial of service, matching `hast-util-raw`
+  9.2.2.
 - `@docusaurus/core` requires `tinypool` 1; use 2.1.2 or later to address
   prototype pollution leading to code execution. Docusaurus only loads it when
   `future.faster.ssgWorkerThreads` is enabled, which this site does not do.
