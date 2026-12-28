@@ -18,24 +18,33 @@ package controller
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	configv1 "github.com/openshift/api/config/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	controllerconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	workloadidentityv1alpha1 "github.com/onurmicoogullari/azure-workload-identity-operator/api/v1alpha1"
 	"github.com/onurmicoogullari/azure-workload-identity-operator/internal/oidc"
+	"github.com/onurmicoogullari/azure-workload-identity-operator/internal/openshift"
 	"github.com/onurmicoogullari/azure-workload-identity-operator/internal/workloadidentity"
 )
 
@@ -604,4 +613,237 @@ var _ = Describe("Controller manager event settling", Ordered, func() {
 			g.Expect(k8sClient.Get(ctx, serviceAccountKey, &corev1.ServiceAccount{})).To(Succeed())
 		}, 5*time.Second, 25*time.Millisecond).Should(Succeed())
 	})
+
+	It("reaches Ready=True after updating an empty OpenShift serviceAccountIssuer under manager RBAC", func() {
+		openShiftScheme := runtime.NewScheme()
+		Expect(scheme.AddToScheme(openShiftScheme)).To(Succeed())
+		Expect(workloadidentityv1alpha1.AddToScheme(openShiftScheme)).To(Succeed())
+		Expect(configv1.AddToScheme(openShiftScheme)).To(Succeed())
+
+		crdDir := writeMinimalOpenShiftCRDs(GinkgoT().TempDir())
+		crdOpts := envtest.CRDInstallOptions{
+			Paths:              []string{crdDir},
+			ErrorIfPathMissing: true,
+		}
+		_, err := envtest.InstallCRDs(cfg, crdOpts)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			Expect(envtest.UninstallCRDs(cfg, crdOpts)).To(Succeed())
+		})
+
+		adminClient, err := client.New(cfg, client.Options{Scheme: openShiftScheme})
+		Expect(err).NotTo(HaveOccurred())
+
+		const (
+			roleName                  = "test-manager-role-openshift-rbac"
+			roleBindingName           = "test-manager-rolebinding-openshift-rbac"
+			operatorUser              = "system:serviceaccount:azure-workload-identity-operator-system:oidcissuer-rbac-test"
+			kubeAPIServerOperatorName = "kube-apiserver"
+		)
+		clusterOperatorNames := []string{kubeAPIServerOperatorName, "authentication", "openshift-apiserver"}
+
+		managerRole := loadManagerClusterRole(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+		managerRole.Name = roleName
+		Expect(adminClient.Create(ctx, managerRole)).To(Succeed())
+		DeferCleanup(func() {
+			_ = adminClient.Delete(ctx, managerRole)
+		})
+
+		roleBinding := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: roleBindingName},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     roleName,
+			},
+			Subjects: []rbacv1.Subject{{
+				Kind:     rbacv1.UserKind,
+				APIGroup: rbacv1.GroupName,
+				Name:     operatorUser,
+			}},
+		}
+		Expect(adminClient.Create(ctx, roleBinding)).To(Succeed())
+		DeferCleanup(func() {
+			_ = adminClient.Delete(ctx, roleBinding)
+		})
+
+		rbacUser, err := testEnv.AddUser(envtest.User{Name: operatorUser}, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		directOperatorClient, err := client.New(rbacUser.Config(), client.Options{Scheme: openShiftScheme})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsForbidden(directOperatorClient.List(ctx, &configv1.ClusterOperatorList{}))).To(BeTrue())
+
+		auth := &configv1.Authentication{
+			ObjectMeta: metav1.ObjectMeta{Name: openshiftAuthenticationName},
+			Spec:       configv1.AuthenticationSpec{ServiceAccountIssuer: ""},
+		}
+		Expect(adminClient.Create(ctx, auth)).To(Succeed())
+		DeferCleanup(func() {
+			_ = adminClient.Delete(ctx, auth)
+		})
+
+		beforeChange := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+		for _, name := range clusterOperatorNames {
+			co := &configv1.ClusterOperator{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+			}
+			Expect(adminClient.Create(ctx, co)).To(Succeed())
+			co.Status.Conditions = healthyClusterOperatorConditions(beforeChange)
+			Expect(adminClient.Status().Update(ctx, co)).To(Succeed())
+		}
+		DeferCleanup(func() {
+			for _, name := range clusterOperatorNames {
+				_ = adminClient.Delete(ctx, &configv1.ClusterOperator{ObjectMeta: metav1.ObjectMeta{Name: name}})
+			}
+		})
+
+		skipNameValidation := true
+		manager, err := ctrl.NewManager(rbacUser.Config(), ctrl.Options{
+			Scheme:                 openShiftScheme,
+			Metrics:                metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress: "0",
+			Controller:             controllerconfig.Controller{SkipNameValidation: &skipNameValidation},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect((&OIDCIssuerReconciler{
+			Client:    manager.GetClient(),
+			Publisher: &countingOIDCPublisher{},
+			OpenShiftServiceAccountIssuer: &openshift.ServiceAccountIssuerClient{
+				Client:              manager.GetClient(),
+				APIReader:           manager.GetAPIReader(),
+				RolloutPollInterval: 25 * time.Millisecond,
+				RolloutTimeout:      5 * time.Second,
+			},
+			OIDCIssuerRefreshInterval: time.Hour,
+		}).SetupWithManager(manager)).To(Succeed())
+
+		issuerKey := types.NamespacedName{Name: workloadidentityv1alpha1.OIDCIssuerName}
+		managerContext, stopManager := context.WithCancel(ctx)
+		managerDone := make(chan error, 1)
+		go func() {
+			managerDone <- manager.Start(managerContext)
+		}()
+		DeferCleanup(func() {
+			stopManager()
+			Eventually(managerDone, 10*time.Second).Should(Receive(BeNil()))
+			deleteOIDCIssuer(ctx, issuerKey)
+		})
+		Expect(manager.GetCache().WaitForCacheSync(managerContext)).To(BeTrue())
+
+		issuer := validOIDCIssuer(issuerKey.Name)
+		issuer.Spec.OpenShift = &workloadidentityv1alpha1.OpenShiftOIDCIssuerConfig{
+			UpdateServiceAccountIssuer: true,
+		}
+		Expect(adminClient.Create(ctx, issuer)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			auth := &configv1.Authentication{}
+			g.Expect(adminClient.Get(ctx, types.NamespacedName{Name: openshiftAuthenticationName}, auth)).To(Succeed())
+			g.Expect(auth.Spec.ServiceAccountIssuer).To(Equal(testIssuerURL))
+		}, 5*time.Second, 25*time.Millisecond).Should(Succeed())
+
+		// Simulate kube-apiserver finishing rollout after Authentication/cluster was patched.
+		// Add 2s to account for RFC3339 1-second timestamp precision in Kubernetes API serialization.
+		rolledOutAt := metav1.NewTime(time.Now().Add(2 * time.Second).Truncate(time.Second))
+		kubeAPIServer := &configv1.ClusterOperator{}
+		Expect(adminClient.Get(ctx, types.NamespacedName{Name: kubeAPIServerOperatorName}, kubeAPIServer)).To(Succeed())
+		kubeAPIServer.Status.Conditions = healthyClusterOperatorConditions(rolledOutAt)
+		Expect(adminClient.Status().Update(ctx, kubeAPIServer)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			current := &workloadidentityv1alpha1.OIDCIssuer{}
+			g.Expect(adminClient.Get(ctx, issuerKey, current)).To(Succeed())
+			g.Expect(current.Status.IssuerURL).To(Equal(testIssuerURL))
+			g.Expect(current.Status.PreviousServiceAccountIssuer).NotTo(BeNil())
+			g.Expect(*current.Status.PreviousServiceAccountIssuer).To(BeEmpty())
+			ready := apimeta.FindStatusCondition(
+				current.Status.Conditions,
+				string(workloadidentityv1alpha1.OIDCIssuerConditionReady),
+			)
+			g.Expect(ready).NotTo(BeNil())
+			g.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(ready.Reason).To(Equal("Published"))
+		}, 5*time.Second, 25*time.Millisecond).Should(Succeed())
+	})
 })
+
+func loadManagerClusterRole(path string) *rbacv1.ClusterRole {
+	raw, err := os.ReadFile(path)
+	Expect(err).NotTo(HaveOccurred())
+	role := &rbacv1.ClusterRole{}
+	Expect(utilyaml.Unmarshal(raw, role)).To(Succeed())
+	return role
+}
+
+func healthyClusterOperatorConditions(transitionTime metav1.Time) []configv1.ClusterOperatorStatusCondition {
+	return []configv1.ClusterOperatorStatusCondition{
+		{
+			Type:               configv1.OperatorAvailable,
+			Status:             configv1.ConditionTrue,
+			LastTransitionTime: transitionTime,
+		},
+		{
+			Type:               configv1.OperatorProgressing,
+			Status:             configv1.ConditionFalse,
+			LastTransitionTime: transitionTime,
+		},
+		{
+			Type:               configv1.OperatorDegraded,
+			Status:             configv1.ConditionFalse,
+			LastTransitionTime: transitionTime,
+		},
+	}
+}
+
+func writeMinimalOpenShiftCRDs(dir string) string {
+	const crdsYAML = `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: authentications.config.openshift.io
+spec:
+  group: config.openshift.io
+  names:
+    kind: Authentication
+    listKind: AuthenticationList
+    plural: authentications
+    singular: authentication
+  scope: Cluster
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusteroperators.config.openshift.io
+spec:
+  group: config.openshift.io
+  names:
+    kind: ClusterOperator
+    listKind: ClusterOperatorList
+    plural: clusteroperators
+    singular: clusteroperator
+  scope: Cluster
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+	Expect(os.WriteFile(filepath.Join(dir, "openshift-config-crds.yaml"), []byte(crdsYAML), 0o600)).To(Succeed())
+	return dir
+}

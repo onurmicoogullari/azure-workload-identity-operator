@@ -112,15 +112,43 @@ func TestServiceAccountIssuerClientWaitForKubeAPIServerRollout(t *testing.T) {
 	for _, name := range serviceAccountIssuerDependentOperators {
 		operators = append(operators, healthyClusterOperator(name, metav1.NewTime(changedAfter.Add(-time.Hour))))
 	}
-	c := fakeOpenShiftClient(t, operators...)
+	cachedClient := fakeOpenShiftClientWithInterceptor(t, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*configv1.ClusterOperator); ok {
+				t.Fatalf("unexpected cached client Get for ClusterOperator %q", key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*configv1.ClusterOperatorList); ok {
+				t.Fatal("unexpected cached client List for ClusterOperator")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	apiReader := fakeOpenShiftClient(t, operators...)
 	issuer := &ServiceAccountIssuerClient{
-		Client:              c,
+		Client:              cachedClient,
+		APIReader:           apiReader,
 		RolloutPollInterval: time.Millisecond,
 		RolloutTimeout:      time.Second,
 	}
 
 	if err := issuer.WaitForKubeAPIServerRollout(context.Background(), changedAfter); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestServiceAccountIssuerClientWaitForKubeAPIServerRolloutRequiresAPIReader(t *testing.T) {
+	c := fakeOpenShiftClient(t)
+	issuer := &ServiceAccountIssuerClient{
+		Client:              c,
+		RolloutPollInterval: time.Millisecond,
+		RolloutTimeout:      time.Second,
+	}
+
+	if err := issuer.WaitForKubeAPIServerRollout(context.Background(), time.Now()); err == nil {
+		t.Fatal("WaitForKubeAPIServerRollout() error = nil, want error when APIReader is nil")
 	}
 }
 
